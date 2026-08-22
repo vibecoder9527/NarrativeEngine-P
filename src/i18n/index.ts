@@ -14,6 +14,7 @@ import { ko } from './locales/ko';
 import { ru } from './locales/ru';
 import { pl } from './locales/pl';
 import { id } from './locales/id';
+import { zhTW } from './locales/zh-TW';
 import { pseudo } from './locales/pseudo';
 import type { LocaleCode, LocalePack, StyleProfile } from './types';
 
@@ -32,11 +33,12 @@ export const LOCALES: Record<LocaleCode, LocalePack> = {
     ru,
     pl,
     id,
+    'zh-TW': zhTW,
     pseudo,
 };
 
 /** Order shown in the language dropdown. `pseudo` is last — it is a test tool. */
-export const LOCALE_ORDER: LocaleCode[] = ['en', 'ko', 'ru', 'pl', 'id', 'pseudo'];
+export const LOCALE_ORDER: LocaleCode[] = ['en', 'ko', 'ru', 'pl', 'id', 'zh-TW', 'pseudo'];
 
 export const DEFAULT_LOCALE: LocaleCode = 'en';
 
@@ -253,8 +255,26 @@ export function countUntranslated(locale: LocaleCode): number {
 export function detectLocale(): LocaleCode {
     if (typeof navigator === 'undefined') return DEFAULT_LOCALE;
     for (const tag of navigator.languages ?? [navigator.language]) {
-        const base = String(tag).toLowerCase().split('-')[0];
+        const lower = String(tag).toLowerCase();
+        // Exact / prefix match against registered codes (handles `zh-TW`).
         // `pseudo` is a test tool and must never be auto-selected.
+        for (const code of Object.keys(LOCALES) as LocaleCode[]) {
+            if (code === 'pseudo') continue;
+            const needle = code.toLowerCase();
+            if (lower === needle || lower.startsWith(`${needle}-`)) return code;
+        }
+        // Traditional Chinese script/region tags that are not the registered code.
+        if (
+            lower === 'zh-hant' ||
+            lower.startsWith('zh-hant-') ||
+            lower === 'zh-hk' ||
+            lower.startsWith('zh-hk-') ||
+            lower === 'zh-mo' ||
+            lower.startsWith('zh-mo-')
+        ) {
+            return 'zh-TW';
+        }
+        const base = lower.split('-')[0];
         if (base !== 'pseudo' && isLocaleCode(base)) return base;
     }
     return DEFAULT_LOCALE;

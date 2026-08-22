@@ -19,6 +19,7 @@ Translations live in `src/i18n/locales/`:
 | Russian | `ru.ts` |
 | Polish | `pl.ts` |
 | Indonesian | `id.ts` |
+| Traditional Chinese (Taiwan) | `zh-TW.ts` |
 
 If your language is not there, copy `ko.ts` to a new file (for example
 `ja.ts` for Japanese) and open an issue — a maintainer adds one line to register
@@ -70,7 +71,7 @@ is often necessary for word order.
 Some keys come in variants ending `.one`, `.few`, `.many`, `.other`. Use the set
 your language actually needs — the app picks the right one for the number.
 
-- **Korean** and **Indonesian** have no plural agreement: `.other` alone is enough.
+- **Korean**, **Indonesian**, and **Traditional Chinese (Taiwan)** have no plural agreement: `.other` alone is enough.
 - **Russian** and **Polish** need `.one` (1, 21, 31…), `.few` (2–4), `.many` (5+, 11–14).
 
 ```ts

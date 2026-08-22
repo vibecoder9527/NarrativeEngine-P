@@ -158,6 +158,13 @@ describe('plurals (Locked Decision 7)', () => {
         }
     });
 
+    it('uses the single Traditional Chinese form for every count', () => {
+        for (const count of [1, 2, 5, 21]) {
+            expect(translateIn('zh-TW', 'settings.language.untranslated', { count }))
+                .toBe(`還有 ${count} 個項目顯示英文。`);
+        }
+    });
+
     it('falls back to .other when the locale has not supplied that plural form', () => {
         const original = LOCALES.ru;
         try {
@@ -207,6 +214,7 @@ describe('applyLocale + style profile (Locked Decision 4)', () => {
         const authored = { textTransform: 'uppercase' as const, letterSpacing: '0.4em' };
         expect(chromeTextStyle(authored, 'en')).toEqual(authored);
         expect(chromeTextStyle(authored, 'ko')).toEqual({ textTransform: 'none', letterSpacing: 'normal' });
+        expect(chromeTextStyle(authored, 'zh-TW')).toEqual({ textTransform: 'none', letterSpacing: 'normal' });
         // Cyrillic keeps its capitals; only the spacing is tightened.
         expect(chromeTextStyle(authored, 'ru')).toEqual({ textTransform: 'uppercase', letterSpacing: 'normal' });
     });
@@ -236,6 +244,7 @@ describe('registry', () => {
         expect(LOCALES.ru.label).toBe('Русский');
         expect(LOCALES.pl.label).toBe('Polski');
         expect(LOCALES.id.label).toBe('Bahasa Indonesia');
+        expect(LOCALES['zh-TW'].label).toBe('繁體中文（台灣）');
     });
 
     it('registers each locale under the code it declares', () => {
@@ -250,12 +259,36 @@ describe('registry', () => {
         expect(isLocaleCode('ko')).toBe(true);
         expect(isLocaleCode('pl')).toBe(true);
         expect(isLocaleCode('id')).toBe(true);
+        expect(isLocaleCode('zh-TW')).toBe(true);
         expect(isLocaleCode('de')).toBe(false);
         expect(isLocaleCode(undefined)).toBe(false);
     });
 
     it('never auto-detects pseudo', () => {
         expect(detectLocale()).not.toBe('pseudo');
+    });
+
+    it('maps Traditional Chinese browser tags to zh-TW', () => {
+        const stub = (langs: string[]) => {
+            Object.defineProperty(globalThis.navigator, 'languages', {
+                configurable: true,
+                get: () => langs,
+            });
+            Object.defineProperty(globalThis.navigator, 'language', {
+                configurable: true,
+                get: () => langs[0],
+            });
+        };
+        stub(['zh-TW']);
+        expect(detectLocale()).toBe('zh-TW');
+        stub(['zh-Hant-TW', 'en-US']);
+        expect(detectLocale()).toBe('zh-TW');
+        stub(['zh-HK']);
+        expect(detectLocale()).toBe('zh-TW');
+        stub(['zh-CN']);
+        expect(detectLocale()).toBe('en');
+        stub(['en-US']);
+        expect(detectLocale()).toBe('en');
     });
 });
 
@@ -268,6 +301,10 @@ describe('coverage counter', () => {
         const total = Object.keys(en).length;
         const done = Object.keys(LOCALES.ko.strings).length;
         expect(countUntranslated('ko')).toBe(total - done);
+    });
+
+    it('reports Traditional Chinese (Taiwan) as fully covered', () => {
+        expect(countUntranslated('zh-TW')).toBe(0);
     });
 });
 
