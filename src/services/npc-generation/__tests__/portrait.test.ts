@@ -96,6 +96,21 @@ describe('generateNPCPortrait — OpenAI-compatible providers', () => {
         expect(result).toBe('https://cdn.test/x.png');
     });
 
+    it('accepts b64_json when a local OpenAI-compatible proxy ignores response_format=url', async () => {
+        mockLlmFetch.mockResolvedValue(jsonResponse({
+            created: 8848676,
+            data: [{ b64_json: 'iVBORw0KGgo=' }],
+        }));
+
+        const result = await generateNPCPortrait(
+            { endpoint: 'https://art.example.com/v1', apiKey: '', modelName: 'Anima/miaomiaoHarem_anima14.safetensors' },
+            'a weathered sellsword',
+        );
+
+        expect(lastCall().url).toBe('https://art.example.com/v1/images/generations');
+        expect(result).toBe('data:image/png;base64,iVBORw0KGgo=');
+    });
+
     it('throws when the endpoint is unset', async () => {
         await expect(generateNPCPortrait(
             { endpoint: '', apiKey: '', modelName: 'x' },

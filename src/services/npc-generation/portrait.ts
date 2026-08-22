@@ -77,9 +77,12 @@ export async function generateNPCPortrait(config: EndpointConfig, prompt: string
             throw new Error('Unexpected output format from OpenRouter: ' + JSON.stringify(data));
         }
 
-        // Match nano-gpt return format
-        if (data.data && data.data[0] && data.data[0].url) {
-            return data.data[0].url;
+        // OpenAI Images API: `url` (nano-gpt, hosted) or `b64_json` (local
+        // ComfyUI / OpenAI-compatible proxies that never host a file).
+        const item = data?.data?.[0];
+        if (item?.url) return item.url;
+        if (typeof item?.b64_json === 'string' && item.b64_json.length > 0) {
+            return `data:${item.media_type || 'image/png'};base64,${item.b64_json}`;
         }
 
         throw new Error('Unexpected output format from Image AI: ' + JSON.stringify(data));
