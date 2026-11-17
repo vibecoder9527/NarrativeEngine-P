@@ -15,8 +15,7 @@ import {
     SandboxFaultError,
     type SandboxWorkerMessage,
 } from './sandboxTypes';
-import { buildModContext, type ModContextMod } from '../modContext';
-import type { LocationEntry } from '../../../types';
+import { buildModContext, modMayAddMessage, type ModContextMod, type ModLocationStateInput } from '../modContext';
 
 /**
  * Phase 4.0 — the per-mod identity the sandbox needs to resolve bare table
@@ -170,6 +169,9 @@ export function validateJournal(
             }
             if (!hasCapability(capabilities, writeCapability(storeEntry.name))) {
                 throw new SandboxFaultError('journal-rejected', `[sandbox] journal rejected: undeclared write "${storeEntry.name}"`);
+            }
+            if (storeEntry.name === 'addMessage' && !modMayAddMessage(storeEntry.args[0])) {
+                throw new SandboxFaultError('journal-rejected', '[sandbox] journal rejected: addMessage cannot add a tool message');
             }
         } else if (entry.kind === 'table') {
             const tableEntry = entry as { kind: 'table'; name: string; rows: unknown };
@@ -357,11 +359,7 @@ function isDoneMessage(message: SandboxWorkerMessage): message is SandboxDoneMes
 function buildSandboxSnapshot(
     mod: SandboxModIdentity,
     facade: HostFacade,
-    locationState?: {
-        readonly currentPlaceId: string | null;
-        readonly currentFeature: string | null;
-        readonly ledger: readonly LocationEntry[];
-    },
+    locationState?: ModLocationStateInput,
 ): SandboxSnapshot {
     const context = buildModContext({
         mod,
@@ -402,11 +400,7 @@ export async function runSandbox(
     capabilities: readonly string[],
     options: SandboxHostOptions & {
         mod?: SandboxModIdentity;
-        locationState?: {
-            readonly currentPlaceId: string | null;
-            readonly currentFeature: string | null;
-            readonly ledger: readonly LocationEntry[];
-        };
+        locationState?: ModLocationStateInput;
     } = {},
 ): Promise<unknown> {
     const deadlineMs = options.deadlineMs ?? SANDBOX_DEADLINE_MS;

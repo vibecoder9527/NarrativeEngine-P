@@ -1,7 +1,7 @@
 import { useRef } from 'react';
 import { AlertCircle, RotateCw } from 'lucide-react';
-import type { ChatMessage, DebugSection, RelationshipMemoryFault, RelationshipMemoryRecord, RelationshipStance } from '../types';
-import { DebugPayloadView } from './DebugPayloadView';
+import type { ChatMessage, RelationshipMemoryFault, RelationshipMemoryRecord, RelationshipStance } from '../types';
+import { DebugPayloadView, type DebugPayloadData } from './DebugPayloadView';
 import { ToolCallChips } from './chat/ToolCallChips';
 import { proseForTTS } from '../services/tts/proseStripper';
 import { hasSwipeSet } from '../services/turn/pendingCommit';
@@ -11,9 +11,12 @@ import { MessageMarkdown } from './message/MessageMarkdown';
 import { SwipeIndicator, ContinueButton } from './message/SwipeIndicator';
 import { ReasoningViewer } from './message/ReasoningViewer';
 import { InlineMessageEditor } from './message/InlineMessageEditor';
-import { MessageActionRail } from './message/MessageActionRail';
+import { MessageActionRail, type CombatLockProps } from './message/MessageActionRail';
+import { useTranslation } from '../i18n/useTranslation';
 import { MessageBelowSlots } from './message/MessageBelowSlots';
 import { SceneImageAttachmentView } from './message/SceneImageAttachmentView';
+import { splitAttachmentBlock } from '../services/vision/describeImage';
+import { PlayerAttachmentView } from './message/PlayerAttachmentView';
 
 interface MessageBubbleProps {
     message: ChatMessage;
@@ -50,6 +53,7 @@ interface MessageBubbleProps {
     relationshipMemories?: RelationshipMemoryRecord[];
     relationshipMemoryFaults?: RelationshipMemoryFault[];
     relationshipStances?: RelationshipStance[];
+    combatLock?: CombatLockProps;
 }
 
 export function MessageBubble({
@@ -77,7 +81,10 @@ export function MessageBubble({
     relationshipMemories = [],
     relationshipMemoryFaults = [],
     relationshipStances = [],
+    combatLock,
 }: MessageBubbleProps) {
+    const { t } = useTranslation();
+    const swipeLockedTitle = combatLock?.swipeLocked ? t('combat.lock.answerFirst') : undefined;
     let markdownContent: string = typeof msg.displayContent === 'string'
         ? msg.displayContent
         : (typeof msg.content === 'string' ? msg.content : '');
@@ -88,6 +95,13 @@ export function MessageBubble({
     // was predicted at gather time and glued on; that prediction was frequently
     // wrong, so strip it rather than show a stale number next to the real one.
     markdownContent = markdownContent.replace(/^Scene\s*#\d+\s*\|?\s*/i, '');
+
+    // Vision v1.5 — an attached image's caption is stored inline in the message
+    // (the model and the archive both need it there). Lift it out for display so
+    // the bubble shows the player's own words, with the machine's reading of the
+    // picture tucked behind a disclosure for auditing.
+    const { caption: attachmentCaption, body: attachmentBody } = splitAttachmentBlock(markdownContent);
+    if (attachmentCaption) markdownContent = attachmentBody;
 
     let thinkingBlock = '';
     const thinkMatch = markdownContent.match(/<think([\s\S]*?)<\/think>/i);
@@ -159,17 +173,24 @@ export function MessageBubble({
             onSpeak={tts.handleSpeak}
             onPauseResume={tts.handlePauseResume}
             onDelete={onDelete}
+            combatLock={combatLock}
         />
     );
 
     return (
         <div
             key={msg.id}
+            data-ui="msg-row"
+            data-role={msg.role}
+            data-editing={isEditing ? 'true' : undefined}
+            data-last={isLastMessage ? 'true' : undefined}
             className={`group flex items-start gap-2 animate-[msg-in_0.2s_ease-out] ${isEditing ? 'w-full' : isUser ? 'justify-end' : 'justify-start'}`}
         >
             {isUser && !isEditing && actionRail}
             <div
                 {...(msg.role === 'assistant' ? { 'data-lore-checkable': 'true', 'data-message-id': msg.id } : {})}
+                data-ui="msg"
+                data-role={msg.role}
                 onTouchStart={handleTouchStart}
                 onTouchEnd={handleTouchEnd}
                 className={`chat-bubble-base ${isEditing ? 'w-full max-w-full' : 'max-w-[95%] md:max-w-[75%]'} px-3 md:px-4 py-2 md:py-3 text-sm font-mono leading-relaxed relative ${isUser
@@ -179,7 +200,7 @@ export function MessageBubble({
                         : 'chat-bubble bg-void-lighter border-l-2 border-border text-text-primary'
                     }`}
             >
-                <div className="flex items-center gap-2 mb-1">
+                <div data-ui="msg-meta" className="flex items-center gap-2 mb-1">
                     <span
                         className={`text-[10px] uppercase tracking-widest ${msg.role === 'user'
                             ? 'text-terminal'
@@ -205,7 +226,10 @@ export function MessageBubble({
                     </span>
                 </div>
 
-                <div className="gm-prose">
+                <div className="gm-prose journal-prose">
+                    {isUser && !isEditing && (msg.attachmentUrl || attachmentCaption) && (
+                        <PlayerAttachmentView url={msg.attachmentUrl} caption={attachmentCaption} />
+                    )}
                     {msg.role === 'assistant' && msg.tool_calls && msg.tool_calls.length > 0 && (
                         <ToolCallChips toolCalls={msg.tool_calls} toolResult={toolResult} />
                     )}
@@ -288,12 +312,29 @@ export function MessageBubble({
                     </div>
                 )}
 
+                {msg.combatBeat?.failed && !isEditing && (
+                    <div className="mt-2 mb-1 flex items-center gap-2 py-2 px-3 bg-void-darker border border-amber-500/30 rounded">
+                        <AlertCircle size={12} className="text-amber-400 shrink-0" />
+                        <span className="text-[11px] text-amber-400/80 truncate flex-1">{t('combat.beat.failed')}</span>
+                        {combatLock?.onRewrite && (
+                            <button
+                                onClick={combatLock.onRewrite}
+                                className="text-[10px] uppercase tracking-wider text-text-dim hover:text-amber-300 shrink-0 flex items-center gap-1"
+                            >
+                                <RotateCw size={10} />
+                                {t('combat.beat.retry')}
+                            </button>
+                        )}
+                    </div>
+                )}
+
                 {hasSwipeSet(msg) && (
                     <div className="mt-2 flex items-center justify-center gap-3 select-none">
                         <SwipeIndicator
                             msg={msg}
                             onPrev={() => onSwipeNavigate?.(msg.id, 'prev')}
                             onNext={() => onSwipeNavigate?.(msg.id, 'next')}
+                            lockedTitle={swipeLockedTitle}
                         />
                         <ContinueButton
                             loading={!!sceneContinueLoading}
@@ -304,12 +345,13 @@ export function MessageBubble({
                                 msg.swipeSet?.[msg.swipeActiveIndex ?? 0]?.streaming === true
                             }
                             onClick={() => onSceneContinue?.(msg.id)}
+                            lockedTitle={swipeLockedTitle}
                         />
                     </div>
                 )}
 
                 {hasDebug && (
-                    <DebugPayloadView debugPayload={msg.debugPayload as { sections?: DebugSection[]; raw?: unknown }} />
+                    <DebugPayloadView debugPayload={msg.debugPayload as DebugPayloadData} />
                 )}
             </div>
             {!isUser && !isEditing && actionRail}

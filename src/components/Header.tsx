@@ -1,6 +1,7 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
-import { Settings, PanelLeftOpen, PanelLeftClose, LogOut, Cpu } from 'lucide-react';
+import { Settings, PanelLeftOpen, PanelLeftClose, LogOut, Cpu } from './icons/narrativeIcons';
+import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../store/useAppStore';
 import { TokenGauge } from './TokenGauge';
 import { saveCampaignState } from '../store/campaignStore';
@@ -11,6 +12,7 @@ import { readRegion, subscribeToRegion, isHeaderStatusEntry, type RegisteredChro
 import { registerHeaderBuiltins, HEADER_BUILTIN_ID_SET, HEADER_TRAILING_ID_SET } from '../services/mods/mounts/headerBuiltins';
 import { HeaderModGroup } from './header/HeaderModGroup';
 import { HeaderScrollRow } from './header/HeaderScrollRow';
+import { NarrativeMark } from './icons/narrativeIcons';
 
 const TIER_CYCLE: Record<AiTier, AiTier> = { lite: 'pro', pro: 'max', max: 'lite' };
 
@@ -32,24 +34,34 @@ function useHeaderActions(): readonly RegisteredChromeEntry[] {
 }
 
 export function Header() {
+    // The header is mounted for the whole campaign, so anything it subscribes
+    // to re-renders it. `context`, `messages`, `condenser`, `divergenceRegister`
+    // and `pinnedExcerpts` are read only inside `handleExit`, and `messages`
+    // changes on every streamed token — subscribing to them re-rendered the
+    // header and its action rail once per token. They are read imperatively in
+    // the handler instead, which is also the fresher value.
     const {
         toggleSettings,
         toggleDrawer,
         drawerOpen,
         activeCampaignId,
         setActiveCampaign,
-        context,
-        messages,
-        condenser,
-        divergenceRegister,
         settings,
         updateSettings,
-    } = useAppStore();
+    } = useAppStore(useShallow(s => ({
+        toggleSettings: s.toggleSettings,
+        toggleDrawer: s.toggleDrawer,
+        drawerOpen: s.drawerOpen,
+        activeCampaignId: s.activeCampaignId,
+        setActiveCampaign: s.setActiveCampaign,
+        settings: s.settings,
+        updateSettings: s.updateSettings,
+    })));
 
-    const pinnedExcerpts = useAppStore(s => s.pinnedExcerpts);
     const aiTier = (settings?.aiTier ?? 'pro') as AiTier;
     const { t } = useTranslation();
     const handleExit = async () => {
+        const { context, messages, condenser, divergenceRegister, pinnedExcerpts } = useAppStore.getState();
         if (activeCampaignId) {
             await saveCampaignState(activeCampaignId, { context, messages, condenser, pinnedExcerpts });
             if (divergenceRegister && (divergenceRegister.entries.length > 0 || (divergenceRegister.prunedLog ?? []).length > 0)) {
@@ -100,7 +112,7 @@ export function Header() {
     }, [ordered]);
 
     return (
-        <header className="h-12 bg-surface border-b border-border flex items-center px-2 sm:px-4 gap-1 sm:gap-2 shrink-0">
+        <header data-ui="appbar" className="h-12 bg-surface border-b border-border flex items-center px-2 sm:px-4 gap-1 sm:gap-2 shrink-0">
             <button
                 onClick={toggleDrawer}
                 className="flex items-center justify-center w-8 h-8 rounded-sm border border-border/40 hover:border-terminal bg-void-lighter hover:bg-terminal/5 text-text-dim hover:text-terminal transition-colors shrink-0 cursor-pointer"
@@ -111,6 +123,7 @@ export function Header() {
             </button>
 
             <h1 className="chrome-label hidden md:block text-terminal text-sm font-bold tracking-[0.3em] uppercase shrink-0">
+                <NarrativeMark size={19} aria-hidden="true" className="inline-block align-middle mr-2" />
                 {t('header.title')}
             </h1>
             <span className="hidden md:inline text-[9px] font-mono text-text-dim shrink-0" title={t('header.version.tooltip', { version: APP_VERSION })}>

@@ -3,9 +3,10 @@ import type { LocalePack } from '../types';
 /**
  * Traditional Chinese (Taiwan) — 台灣正體中文。
  *
- * Full UI translation against `en.ts`. Chinese has no letter case and no
- * plural agreement; `.one` and `.other` are both filled so coverage is
- * complete rather than leaking English for count=1.
+ * Traditional Chinese for the strings that existed when this locale was
+ * added. Newer keys fall back to English until they are translated.
+ * Chinese has no letter case and no plural agreement; `.one` and `.other`
+ * are both filled so a count does not leak the English one/other split.
  *
  * Visual: cancel ALL-CAPS and wide tracking — CJK has no case, and the
  * English chrome's letter-spacing makes characters read as broken.

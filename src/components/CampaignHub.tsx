@@ -1,9 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Settings, Upload, Loader2, BookPlus } from 'lucide-react';
+import { Settings, Upload, Loader2, BookPlus, FileInput } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import {
     listCampaigns, deleteCampaign, saveCampaign,
-    exportCampaign, importCampaign,
+    exportCampaign, importCampaign, copyCampaign, type CampaignCopyOptions,
 } from '../store/campaignStore';
 import { hydrateCampaign } from '../store/campaignHydrator';
 import { API_BASE as API } from '../lib/apiBase';
@@ -12,10 +12,14 @@ import type { Campaign } from '../types';
 import { useCampaignForm } from './hooks/useCampaignForm';
 import { CampaignFormModal } from './CampaignFormModal';
 import { CoverflowCarousel } from './CoverflowCarousel';
+import { CampaignCopyDialog } from './CampaignCopyDialog';
 import { Backdrop } from './primitives/Backdrop';
 import { GhostBtn, DangerBtn } from './primitives/Buttons';
 import { WorldLoreModal } from './WorldLoreModal';
+import { STImportWizard } from './import/STImportWizard';
+import { BetaUiToggle } from './BetaUiToggle';
 import { useTranslation } from '../i18n/useTranslation';
+import { NarrativeMark } from './icons/narrativeIcons';
 
 export function CampaignHub() {
     // `chromeText` handles the inline-styled hero label below: CSS cannot
@@ -27,21 +31,27 @@ export function CampaignHub() {
     const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
     const [isExporting, setIsExporting] = useState<string | null>(null);
     const [isImporting, setIsImporting] = useState(false);
+    const [copyTarget, setCopyTarget] = useState<Campaign | null>(null);
     const importInputRef = useRef<HTMLInputElement>(null);
+    const worldBuilderOpen = useAppStore(s => s.worldLoreModalOpen);
     const [modalOpen, setModalOpen] = useState(false);
     const [editingCampaign, setEditingCampaign] = useState<Campaign | null>(null);
+    // WO-C §10.5 — the SillyTavern card import wizard. On success it hydrates the
+    // new campaign, which sets `activeCampaignId`; App.tsx leaves the hub by itself.
+    const [stImportOpen, setStImportOpen] = useState(false);
 
-    const refresh = useCallback(async () => {
+    const refresh = useCallback(async (focusId?: string) => {
         const list = await listCampaigns();
         const valid = list.filter(c => c && c.id && c.name && c.id !== 'undefined');
         setCampaigns(valid);
-        setActiveIdx(prev => Math.min(prev, Math.max(valid.length - 1, 0)));
+        const focusIdx = focusId ? valid.findIndex(c => c.id === focusId) : -1;
+        setActiveIdx(prev => focusIdx >= 0 ? focusIdx : Math.min(prev, Math.max(valid.length - 1, 0)));
     }, []);
 
     const form = useCampaignForm({
         editingCampaign,
         setEditingCampaign,
-        onDone: () => { setModalOpen(false); refresh(); },
+        onDone: () => { setModalOpen(false); void refresh(); },
     });
 
     useEffect(() => {
@@ -82,6 +92,13 @@ export function CampaignHub() {
         finally { setIsExporting(null); }
     };
 
+    const handleCopy = async (options: CampaignCopyOptions) => {
+        if (!copyTarget) return;
+        const copy = await copyCampaign(copyTarget.id, options);
+        setCopyTarget(null);
+        await refresh(copy.id);
+    };
+
     const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
         if (!file) return;
@@ -114,6 +131,7 @@ export function CampaignHub() {
 
     return (
         <div
+            data-ui="hub"
             style={{
                 minHeight: '100vh',
                 background: 'var(--color-void)',
@@ -164,6 +182,39 @@ export function CampaignHub() {
             >
                 {isImporting ? <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} /> : <Upload size={15} />}
             </button>
+
+            {/* Import from SillyTavern.
+                WO-C §10.5 asked for top:20/left:64, but the Beta UI pill has held
+                that slot since 14cac1f (`.beta-toggle` in styles/beta.css, and it
+                is unscoped so it shows in both skins). Sitting directly under the
+                campaign-import button keeps the two import affordances together
+                and clears the pill, which ends at y=56. */}
+            <button
+                onClick={() => setStImportOpen(true)}
+                title={t('hub.stImport.tooltip')}
+                style={{
+                    position: 'absolute', top: 64, left: 20,
+                    width: 36, height: 36, borderRadius: '50%',
+                    border: '1px solid color-mix(in srgb, var(--color-terminal) 25%, transparent)',
+                    background: 'rgba(255,255,255,0.04)',
+                    color: 'rgba(107,107,107,0.5)',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    cursor: 'pointer', zIndex: 10, transition: 'all 0.2s',
+                }}
+                onMouseEnter={e => {
+                    (e.currentTarget as HTMLButtonElement).style.borderColor = 'color-mix(in srgb, var(--color-terminal) 65%, transparent)';
+                    (e.currentTarget as HTMLButtonElement).style.color = 'var(--color-terminal)';
+                }}
+                onMouseLeave={e => {
+                    (e.currentTarget as HTMLButtonElement).style.borderColor = 'color-mix(in srgb, var(--color-terminal) 25%, transparent)';
+                    (e.currentTarget as HTMLButtonElement).style.color = 'rgba(107,107,107,0.5)';
+                }}
+            >
+                <FileInput size={15} />
+            </button>
+
+            {/* Beta UI flag — hub only (see BetaUiToggle). */}
+            <BetaUiToggle />
 
             {/* Settings button */}
             <button
@@ -217,6 +268,7 @@ export function CampaignHub() {
 
             {/* Hero text */}
             <div style={{ textAlign: 'center', marginBottom: 44, position: 'relative', zIndex: 2 }}>
+                <NarrativeMark size={48} strokeWidth={1.8} aria-hidden="true" style={{ color: 'var(--color-terminal)', margin: '0 auto 18px' }} />
                 <div style={{
                     fontFamily: "'JetBrains Mono', monospace",
                     fontSize: 10, color: 'color-mix(in srgb, var(--color-terminal) 65%, transparent)',
@@ -257,6 +309,7 @@ export function CampaignHub() {
                 onEdit={openEdit}
                 onDelete={id => setConfirmDelete(id)}
                 onExport={handleExport}
+                onCopy={setCopyTarget}
                 exportingId={isExporting}
                 onNew={openCreate}
             />
@@ -282,9 +335,24 @@ export function CampaignHub() {
                 </Backdrop>
             )}
 
+            {/* ── Copy Campaign ── */}
+            {copyTarget && (
+                <CampaignCopyDialog
+                    campaign={copyTarget}
+                    onCopy={handleCopy}
+                    onClose={() => setCopyTarget(null)}
+                />
+            )}
+
             {/* ── Create / Edit Modal ── */}
             {modalOpen && (
-                <CampaignFormModal
+                <div hidden={worldBuilderOpen}><CampaignFormModal
+                    roster={form.roster}
+                    setRoster={form.setRoster}
+                    preparedWorld={form.preparedWorld}
+                    setPreparedWorld={form.setPreparedWorld}
+                    saving={form.saving}
+                    onOpenBuilder={() => useAppStore.getState().toggleWorldLoreModal()}
                     editingCampaign={form.editingCampaign}
                     name={form.name}
                     setName={form.setName}
@@ -303,8 +371,15 @@ export function CampaignHub() {
                     handleSave={form.handleSave}
                     resetForm={form.resetForm}
                     onClose={() => setModalOpen(false)}
-                />
+                /></div>
             )}
+
+            {/* ── SillyTavern Card Import ── */}
+            <STImportWizard
+                open={stImportOpen}
+                onClose={() => setStImportOpen(false)}
+                onDone={() => void refresh()}
+            />
 
             {/* ── World Lore Modal ── */}
             <WorldLoreModal />

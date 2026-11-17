@@ -1,16 +1,19 @@
-﻿import type { StateCreator } from 'zustand';
-import type { PayloadTrace, PipelinePhase, StreamingStats, LoreCheckResult, LoreCheckSelection, ArmedLoot } from '../../types';
+import type { StateCreator } from 'zustand';
+import type { PayloadTrace, PipelinePhase, StreamingStats, LoreCheckResult, LoreCheckSelection, ArmedLoot, ArmedGalleryRecall, GallerySource } from '../../types';
 import type { OneShotEventId } from '../../services/oneshot/oneShotEvents';
 
 // WO-screen-modernization §A-2 — `rules-mgr` is gone. Rules Manager merged
 // into System Context as the [Write | Retrieval] segmented control; the nav
 // drawer's screen map no longer carries a separate entry.
-export type ContextScreenId = 'sys' | 'world' | 'eng' | 'chpt' | 'mem';
+export type ContextScreenId = 'sys' | 'world' | 'eng' | 'chpt' | 'mem' | 'glossary';
 
 
 // ── Slice type ─────────────────────────────────────────────────────────
 
 export type UISlice = {
+    injectionModifierOpen: boolean;
+    openInjectionModifier: () => void;
+    closeInjectionModifier: () => void;
     settingsOpen: boolean;
     drawerOpen: boolean;
     npcLedgerOpen: boolean;
@@ -19,6 +22,8 @@ export type UISlice = {
     blockViewOpen: boolean;
     backupModalOpen: boolean;
     contextScreen: ContextScreenId | null;
+    glossaryDraftName: string | null;
+    openGlossary: (name?: string) => void;
     lastPayloadTrace?: PayloadTrace[];
     pipelinePhase: PipelinePhase;
     streamingStats: StreamingStats | null;
@@ -88,6 +93,15 @@ export type UISlice = {
     pinnedMemoriesOpen: boolean;
     togglePinnedMemories: () => void;
     closePinnedMemories: () => void;
+    // Image Gallery (Vision v2)
+    galleryOpen: boolean;
+    galleryFilter: GallerySource | null;
+    openGallery: (filter?: GallerySource | null) => void;
+    closeGallery: () => void;
+    /** Entries armed to be handed to the story AI on the NEXT send. Fires once,
+     *  then the sender clears it — same contract as `armedOneShot`. */
+    armedGalleryRecall: ArmedGalleryRecall[] | null;
+    setArmedGalleryRecall: (entries: ArmedGalleryRecall[] | null) => void;
     // Inline Scene Image V1
     sceneImageModalOpen: boolean;
     sceneImageDraft: import('../../types').SceneImageDraft | null;
@@ -101,6 +115,9 @@ export type UISlice = {
 // ── Slice creator ──────────────────────────────────────────────────────
 
 export const createUISlice: StateCreator<UISlice, [], [], UISlice> = (set) => ({
+    injectionModifierOpen: false,
+    openInjectionModifier: () => set({ injectionModifierOpen: true }),
+    closeInjectionModifier: () => set({ injectionModifierOpen: false }),
     settingsOpen: false,
     drawerOpen: true,
     npcLedgerOpen: false,
@@ -109,6 +126,8 @@ export const createUISlice: StateCreator<UISlice, [], [], UISlice> = (set) => ({
     blockViewOpen: false,
     backupModalOpen: false,
     contextScreen: null,
+    glossaryDraftName: null,
+    openGlossary: (name) => set({ contextScreen: 'glossary', glossaryDraftName: name ?? null }),
     pipelinePhase: 'idle',
     streamingStats: null,
     loreCheckOpen: false,
@@ -123,8 +142,8 @@ export const createUISlice: StateCreator<UISlice, [], [], UISlice> = (set) => ({
     toggleLocationLedger: () => set((s) => ({ locationLedgerOpen: !s.locationLedgerOpen })),
     toggleBlockView: () => set((s) => ({ blockViewOpen: !s.blockViewOpen })),
     toggleBackupModal: () => set((s) => ({ backupModalOpen: !s.backupModalOpen })),
-    openContextScreen: (screen) => set({ contextScreen: screen }),
-    closeContextScreen: () => set({ contextScreen: null }),
+    openContextScreen: (screen) => set({ contextScreen: screen, glossaryDraftName: null }),
+    closeContextScreen: () => set({ contextScreen: null, glossaryDraftName: null }),
     setLastPayloadTrace: (trace) => set({ lastPayloadTrace: trace }),
     setPipelinePhase: (phase) => set({ pipelinePhase: phase }),
     setStreamingStats: (stats) => set({ streamingStats: stats }),
@@ -166,6 +185,12 @@ export const createUISlice: StateCreator<UISlice, [], [], UISlice> = (set) => ({
     pinnedMemoriesOpen: false,
     togglePinnedMemories: () => set((s) => ({ pinnedMemoriesOpen: !s.pinnedMemoriesOpen })),
     closePinnedMemories: () => set({ pinnedMemoriesOpen: false }),
+    galleryOpen: false,
+    galleryFilter: null,
+    openGallery: (filter = null) => set({ galleryOpen: true, galleryFilter: filter }),
+    closeGallery: () => set({ galleryOpen: false }),
+    armedGalleryRecall: null,
+    setArmedGalleryRecall: (entries) => set({ armedGalleryRecall: entries && entries.length > 0 ? entries : null }),
     sceneImageModalOpen: false,
     sceneImageDraft: null,
     openSceneImageModal: (draft) => set({ sceneImageModalOpen: true, sceneImageDraft: draft }),

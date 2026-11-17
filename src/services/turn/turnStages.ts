@@ -30,7 +30,6 @@ import { sanitizePayloadForApi } from '../lib/payloadSanitizer';
 import { getToolDefinitions } from './toolHandlers';
 import { resolveToolHandler } from './toolRegistry';
 import { gatherContext } from './contextGatherer';
-import { tierAllows } from './aiTier';
 import { extractAndStripSceneStakes } from './sceneStakesTag';
 import { capturePendingTurnSnapshot } from './pendingCommit';
 import { buildWatchdogDossier } from './directorWatchdog';
@@ -43,8 +42,10 @@ import { hasHostModelRole, type HostFacade } from './hostFacade';
 import { emitCoreEvent, emitCoreEventLazy } from '../mods/events';
 import { runPromptInterceptors } from '../mods/interceptors';
 import { runFactPublishers } from '../mods/facts';
-import { blockTokenCap } from './blockEnablement';
+import { blockTokenCap, isBlockEnabled } from './blockEnablement';
 import { BUILTIN_IDS, getBuiltinTokenCap } from '../payload/contributions/builtins';
+import { combatNoteRegistryOption } from '../combat/combatTurnNotes';
+import { abilityLimitsOf } from '../combat/abilityProposalArgs';
 
 const MAX_TOOL_CALLS_PER_TURN = 5;
 
@@ -153,6 +154,24 @@ export function resolveEngineRolls(
         }
     }
 
+    // Image Gallery recall: the player handed the story AI an image it has already
+    // been shown. Appended AFTER the historyInput capture like the one-shot above,
+    // so it steers THIS turn only — a costume recalled a dozen times across a long
+    // campaign must not leave a dozen copies compounding in durable history. The
+    // GM's reply is archived normally, so the detail still reaches long-term memory.
+    const armedRecall = state.armedGalleryRecall;
+    if (armedRecall && armedRecall.length > 0) {
+        const blocks = armedRecall
+            .filter(entry => entry.caption.trim())
+            .map(entry => `[IMAGE THE PLAYER IS SHOWING YOU — ${entry.title}]\n${entry.caption.trim()}\n[/IMAGE]`);
+        if (blocks.length > 0) {
+            ctx.finalInput += `\n\n${blocks.join('\n\n')}`;
+            for (const entry of armedRecall) {
+                ctx.displayInputFinal += `\n\n🖼 Image recalled — ${entry.title}`;
+            }
+        }
+    }
+
     // Absolute Command v1: player-facing reveal only. The command block itself
     // travels as a buildPayload parameter (placed AFTER userMessage for maximum
     // recency) so it is NOT appended to ctx.finalInput — that keeps it out of
@@ -171,11 +190,13 @@ export function addUserTurnMessage(
     callbacks: TurnCallbacks,
 ): void {
     const userMsgId = uid();
+    ctx.userMessageId = userMsgId;
     callbacks.addMessage({
         id: userMsgId,
         role: 'user',
         content: ctx.historyInput,
         displayContent: ctx.displayInputFinal,
+        attachmentUrl: ctx.attachmentUrl,
         timestamp: Date.now()
     });
     callbacks.setStreaming(true);
@@ -218,7 +239,7 @@ export async function runIntroEngineStage(
     const messages = data?.messages ?? state.messages;
     const npcLedger = data?.npcLedger ?? state.npcLedger;
     const provider = facade ? undefined : state.provider;
-    if (!context.npcIntroEngineActive || !tierAllows(config?.aiTier ?? settings.aiTier, 'introEngine')) return;
+    if (!context.npcIntroEngineActive || !isBlockEnabled('introEngine', config?.aiTier ?? settings.aiTier, settings.moduleEnabled)) return;
     const seenNpcNames = new Set((npcLedger ?? []).map((n: NPCEntry) => n.name.toLowerCase()));
     try {
         const auxProvider = facade ? undefined : state.getFreshAuxiliaryProvider?.() ?? provider;
@@ -295,7 +316,7 @@ export async function runDirectorStage(
     // and issues a Writer Brief for the next turn. Runs after context gathering (so the
     // dossier + last assistant message are settled) and before buildPayload (so the Brief
     // can ride below the cache boundary in the final user message). Gated by
-    // tierAllows(tier, 'directorBrief') — lite never calls. Graceful on timeout/abort/
+    // isBlockEnabled('directorBrief', …) — lite never calls. Graceful on timeout/abort/
     // parse-failure/any error: runDirectorBrief returns null and the turn continues with
     // just the watchdog nudge (buildPayload suppresses the nudge only when a Brief string
     // is actually passed). Computed once per (campaignId, userMessage) — a swipe/regenerate
@@ -308,7 +329,7 @@ export async function runDirectorStage(
     // `runDirectorBrief` catches internally and returns null, so the turn proceeds. The
     // `onDirectorBriefPhase` callback toggles the UI's "Director drafting brief…" state.
     let directorBrief: string | null = null;
-    if (tierAllows(settings.aiTier, 'directorBrief')) {
+    if (isBlockEnabled('directorBrief', settings.aiTier, settings.moduleEnabled)) {
         const skipSignal = state.directorSkipController?.signal;
         const directorSignal = skipSignal
             ? AbortSignal.any([abortController.signal, skipSignal])
@@ -332,6 +353,7 @@ export async function runDirectorStage(
                     getBuiltinTokenCap(BUILTIN_IDS.directorBrief)?.default ?? 1500,
                     state.settings.moduleTokens,
                 ),
+                thinking: isBlockEnabled('directorThinking', settings.aiTier, settings.moduleEnabled),
                 modelCall: facade && hasHostModelRole(facade, 'auxiliary')
                     ? (prompt, request) => facade.model.call('auxiliary', { prompt, ...request }).then(result => result.content)
                     : undefined,
@@ -488,6 +510,7 @@ export function buildTurnPayload(
         // `undefined` when no mod registered a publisher, which is the
         // byte-identical zero-mod path.
         publishedFacts: ctx.publishedFacts,
+        ...combatNoteRegistryOption(context),
     });
 
     ctx.payload = payloadResult.messages;
@@ -583,6 +606,13 @@ export async function runGenerationStage(
     // failure path never commits, and success re-captures with the complete bus.
     capturePendingTurnSnapshot(state, payload, state.displayInput, ctx);
 
+    // Turn-loop timings. The two retry values are real backoff after an LLM
+    // error; the tool continuation is a trampoline, not a wait.
+    const TOOL_CONTINUATION_MS = 0;
+    const CHECKING_NOTES_DWELL_MS = 400;
+    const API_RETRY_1_BACKOFF_MS = 2000;
+    const API_RETRY_2_BACKOFF_MS = 4000;
+
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     const abortListener = () => {
         if (retryTimer) {
@@ -595,8 +625,21 @@ export async function runGenerationStage(
     const stripLLMSceneHeader = (text: string): string =>
         text.replace(/^Scene\s*#\d+\s*\|?\s*/i, '');
 
+    const sentRequests: string[] = [];
+    const { userMessageId } = ctx;
+    const { updateMessageById } = callbacks;
+    const captureRequest = state.settings.debugMode && userMessageId && updateMessageById
+        ? (body: string) => {
+            sentRequests.push(body);
+            updateMessageById(userMessageId, {
+                debugPayload: { sections: ctx.payloadDebugSections, raw: payload, sentRequests: [...sentRequests] },
+            });
+        }
+        : undefined;
+
     let accumulatedContent = '';
     const armed = state.armedRoll;
+    let abilityProposed = false;
 
     const executeTurn = async (currentPayload: any[], toolCallCount = 0, apiRetryCount = 0, existingMsgId?: string) => {
         if (abortController.signal.aborted) return;
@@ -621,7 +664,9 @@ export async function runGenerationStage(
         // When the player armed a manual roll, the resolved fact is already in the payload;
         // offering the tool too would let the model double-roll (WO-H).
         const allowDiceTool = context.diceFairnessActive === false && !armed;
-        const tools = allowTools ? getToolDefinitions({ allowDiceTool }) : undefined;
+        const allowCombatTool = state.combatToolAllowed === true;
+        const allowAbilityTool = state.abilityToolAllowed === true;
+        const tools = allowTools ? getToolDefinitions({ allowDiceTool, allowCombatTool, allowAbilityTool, diceSystem: context.diceSystem }) : undefined;
 
         callbacks.setPipelinePhase?.('generating');
         callbacks.setLoadingStatus?.(null);
@@ -652,7 +697,7 @@ export async function runGenerationStage(
                     }
 
                     const engineText = stripLLMSceneHeader(finalText);
-                    const dispatchResult = toolHandler({ arguments: toolCall.arguments, loreChunks, notebook: state.context.notebook, diceSystem: context.diceSystem });
+                    const dispatchResult = toolHandler({ arguments: toolCall.arguments, loreChunks, notebook: state.context.notebook, diceSystem: context.diceSystem, npcLedger: state.npcLedger, abilityLimits: abilityLimitsOf(context), abilityAlreadyProposed: abilityProposed });
                     if (dispatchResult.accumulation === 'overwrite') {
                         accumulatedContent = engineText;
                     } else {
@@ -687,6 +732,13 @@ export async function runGenerationStage(
                     if (dispatchResult.proposal) {
                         callbacks.stageInventoryProposal?.(dispatchResult.proposal);
                     }
+                    if (dispatchResult.combatProposal) {
+                        callbacks.stageCombatProposal?.({ id: uid(), messageId: assistantMsgId, source: 'tool', ...dispatchResult.combatProposal });
+                    }
+                    if (dispatchResult.abilityProposal) {
+                        abilityProposed = true;
+                        callbacks.stageAbilityProposal?.({ id: uid(), messageId: assistantMsgId, ability: dispatchResult.abilityProposal });
+                    }
 
                     const toolMsgId = uid();
                     callbacks.addMessage({
@@ -706,15 +758,28 @@ export async function runGenerationStage(
                         tool_call_id: toolCall.id
                     } as unknown as import('../chatEngine').OpenAIMessage);
 
+                    // The tool handler above runs synchronously, so nothing is
+                    // in flight here. The timer is a trampoline that breaks the
+                    // recursion out of this call stack; it does not need to be
+                    // a delay.
+                    //
+                    // The one exception is the lore tool, whose "checking notes"
+                    // indicator is raised immediately before that synchronous
+                    // call and cleared here. With no dwell it would appear and
+                    // vanish inside a single frame, so it alone keeps one — and
+                    // it costs nothing for the other tools, which previously
+                    // paid the same 800 ms for no visible reason. At up to five
+                    // tool calls that was four seconds of dead wait per turn.
+                    const isLoreTool = toolName === 'query_campaign_lore';
                     retryTimer = setTimeout(() => {
                         retryTimer = null;
                         if (abortController.signal.aborted) return;
-                        if (toolName === 'query_campaign_lore') {
+                        if (isLoreTool) {
                             callbacks.onCheckingNotes(false);
                             callbacks.setPipelinePhase?.('generating');
                         }
                         executeTurn(currentPayload, toolCallCount + 1, 0, assistantMsgId);
-                    }, 800);
+                    }, isLoreTool ? CHECKING_NOTES_DWELL_MS : TOOL_CONTINUATION_MS);
                     return;
                 }
 
@@ -859,7 +924,7 @@ export async function runGenerationStage(
                         retryTimer = null;
                         if (abortController.signal.aborted) return;
                         executeTurn(currentPayload, toolCallCount, 1, assistantMsgId);
-                    }, 2000);
+                    }, API_RETRY_1_BACKOFF_MS);
                 } else if (apiRetryCount === 1) {
                     if (!currentAssistantContent) {
                         callbacks.updateLastAssistant(`⚠️ Error: ${err}. Retrying without tools...`);
@@ -869,7 +934,7 @@ export async function runGenerationStage(
                         retryTimer = null;
                         if (abortController.signal.aborted) return;
                         executeTurn(currentPayload, 999, 2, assistantMsgId);
-                    }, 4000);
+                    }, API_RETRY_2_BACKOFF_MS);
                 } else {
                     if (!currentAssistantContent) {
                         callbacks.updateLastAssistant(`⚠️ Error: ${err}`);
@@ -900,7 +965,10 @@ export async function runGenerationStage(
             tools ? [...tools] : undefined,
             abortController,
             state.sampling,
-            (state.provider as EndpointConfig).thinkingEffort as ThinkingEffort | undefined
+            (state.provider as EndpointConfig).thinkingEffort as ThinkingEffort | undefined,
+            'story-generation',
+            undefined,
+            captureRequest
         );
     };
 

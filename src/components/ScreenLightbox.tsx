@@ -105,6 +105,7 @@ export function ScreenLightbox({ size = 'default', width = 'form', title, onClos
 
     return (
         <div
+            data-motion="overlay"
             className="fixed inset-0 z-[100] flex items-center justify-center bg-void/80 backdrop-blur-sm"
             role="dialog"
             aria-modal="true"
@@ -114,6 +115,7 @@ export function ScreenLightbox({ size = 'default', width = 'form', title, onClos
             <div
                 ref={panelRef}
                 tabIndex={-1}
+                data-ui="screen"
                 className={`relative ${panelSize} bg-surface border border-border flex flex-col shadow-2xl overflow-hidden`}
                 onClick={(event) => event.stopPropagation()}
             >

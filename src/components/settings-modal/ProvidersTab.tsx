@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { Plus, Trash2, ChevronDown, ChevronRight, Loader2, CheckCircle, XCircle } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { testConnection } from '../../services/chatEngine';
-import type { LLMProvider, ApiFormat, ThinkingEffort, ComfyUiSettings } from '../../types';
-import { detectFormatFromEndpoint } from '../../utils/llmApiHelper';
+import type { LLMProvider, ApiFormat, ComfyUiSettings, ServiceTier } from '../../types';
+import { detectFormatFromEndpoint, parseCustomBody, supportsServiceTier } from '../../utils/llmApiHelper';
+import { DEFAULT_PORTRAIT_PROMPT_CHARS } from '../../services/npc/portraitPrompt';
 import { toast } from '../Toast';
 import { uid } from '../../utils/uid';
 
@@ -83,6 +84,14 @@ export function ProvidersTab() {
         });
     };
 
+    const handleImagePromptLimitChange = (rawValue: string) => {
+        if (!activeProvider) return;
+        const parsed = Number(rawValue.trim());
+        updateProvider(activeProvider.id, {
+            maxImagePromptChars: rawValue.trim() !== '' && Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined,
+        });
+    };
+
     const handleApiFormatChange = (newFormat: ApiFormat) => {
         if (!activeProvider) return;
         let endpoint = (activeProvider.endpoint || '').replace(/\/+$/, '');
@@ -153,10 +162,13 @@ export function ProvidersTab() {
     const config = activeProvider;
     const isComfy = (config?.apiFormat || 'openai') === 'comfyui';
     const isOpenRouter = (config?.apiFormat || 'openai') === 'openrouter';
+    // Image-only formats, or any provider a preset uses for its Image Generation AI slot.
+    const isImageProvider = !!config && (isComfy || isOpenRouter
+        || settings.presets.some(p => p.imageAIProviderId === config.id));
 
     return (
-        <div className="flex flex-col">
-            <div className="flex flex-col mb-6">
+        <div data-ui="providers" className="flex flex-col">
+            <div data-ui="provider-list" className="flex flex-col mb-6">
                 <label className="text-text-dim text-xs uppercase tracking-widest mb-2 font-bold">Providers</label>
                 <div className="flex items-center gap-1 border-b border-border overflow-x-auto pb-px">
                     {settings.providers.map((p) => (
@@ -182,7 +194,7 @@ export function ProvidersTab() {
             </div>
 
             {config && (
-                <div className="mb-8">
+                <div data-ui="provider-config" className="mb-8">
                     <div className="border border-border rounded mb-3 bg-void-lighter overflow-hidden">
                         <button
                             onClick={() => setIsExpanded(!isExpanded)}
@@ -198,7 +210,7 @@ export function ProvidersTab() {
                             /* Two columns once there is room for them. DOM order
                                already pairs up the way the layout wants —
                                Label|Endpoint, then Format full-width, then
-                               Model|Key, then Streaming|Thinking — so nothing
+                               Model|Key, then Streaming|thinking note — so nothing
                                is reordered here; the fields that need the full
                                row just declare `xl:col-span-2`. Without this a
                                full-stretch pane turns the API key into a
@@ -232,7 +244,7 @@ export function ProvidersTab() {
                                 </div>
                                 <div className="xl:col-span-2">
                                     <label className="block text-[11px] text-text-dim uppercase tracking-wider mb-1">API Format</label>
-                                    <div className="flex border border-border overflow-hidden rounded">
+                                    <div data-ui="seg" className="flex border border-border overflow-hidden rounded">
                                         {(['openai', 'ollama', 'claude', 'gemini', 'comfyui', 'openrouter'] as ApiFormat[]).map(fmt => (
                                             <button
                                                 key={fmt}
@@ -296,27 +308,27 @@ export function ProvidersTab() {
                                         </button>
                                     </div>
                                 )}
-                                {!isComfy && (
+                                {supportsServiceTier(config) && (
                                     <div>
-                                        <label className="block text-[11px] text-text-dim uppercase tracking-wider mb-1" title="Requests reasoning from the model when supported. 'Max' maps to xhigh on OpenAI, max on DeepSeek V4, HIGH on Gemini.">
-                                            Thinking effort
-                                        </label>
-                                        <div className="flex border border-border overflow-hidden rounded">
-                                            {(['off', 'low', 'medium', 'high', 'max'] as ThinkingEffort[]).map(level => (
-                                                <button
-                                                    key={level}
-                                                    onClick={() => handleFieldChange('thinkingEffort', level === 'off' ? undefined : level)}
-                                                    className={`flex-1 px-2 py-1.5 text-[9px] uppercase tracking-wider transition-colors focus:outline-none ${(config.thinkingEffort === level) || (!config.thinkingEffort && level === 'off')
-                                                        ? 'bg-terminal text-void font-bold'
-                                                        : 'bg-void text-text-dim hover:text-text-primary'
-                                                    }`}
-                                                    title={level === 'max' ? 'OpenAI & DeepSeek cap at High — Max sends High.' : undefined}
-                                                >
-                                                    {level.charAt(0).toUpperCase() + level.slice(1)}
-                                                </button>
-                                            ))}
-                                        </div>
+                                        <label className="block text-[11px] text-text-dim uppercase tracking-wider mb-1">Service Tier</label>
+                                        <select
+                                            value={config.serviceTier ?? ''}
+                                            onChange={(e) => handleFieldChange('serviceTier', (e.target.value || undefined) as ServiceTier | undefined)}
+                                            className="w-full bg-surface border border-border px-3 py-2 text-sm text-text-primary focus:border-terminal focus:outline-none appearance-none"
+                                        >
+                                            <option value="">Default</option>
+                                            <option value="flex">Flex (cheaper, slower)</option>
+                                            <option value="priority">Priority (faster, costs more)</option>
+                                        </select>
+                                        <p className="text-[10px] text-text-dim mt-1 leading-relaxed">
+                                            Only some models offer a tier. Flex requests go only to providers that offer flex, so they may fail where priority falls back.
+                                        </p>
                                     </div>
+                                )}
+                                {!isComfy && (
+                                    <p className="text-[10px] text-text-dim py-2">
+                                        Thinking effort is set per slot in the Presets tab.
+                                    </p>
                                 )}
                                 {!isComfy && (
                                     <div>
@@ -337,7 +349,50 @@ export function ProvidersTab() {
                                         </p>
                                     </div>
                                 )}
-                                <div className="pt-2 xl:col-span-2 grid grid-cols-1 xl:grid-cols-2 gap-x-6 gap-y-3 items-start">
+                                {isImageProvider && (
+                                    <div>
+                                        <label className="block text-[11px] text-text-dim uppercase tracking-wider mb-1">
+                                            Image prompt limit
+                                        </label>
+                                        <input
+                                            type="number"
+                                            min={1}
+                                            step={1}
+                                            value={config.maxImagePromptChars ?? ""}
+                                            onChange={(e) => handleImagePromptLimitChange(e.target.value)}
+                                            placeholder={String(DEFAULT_PORTRAIT_PROMPT_CHARS)}
+                                            className="w-full bg-surface border border-border px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/40 font-mono focus:border-terminal focus:outline-none"
+                                        />
+                                        <p className="text-[10px] text-text-dim mt-1 leading-relaxed">
+                                            Most characters an NPC portrait prompt may use. Blank = {DEFAULT_PORTRAIT_PROMPT_CHARS}, which can shorten clothing and other details on full profiles. Raise it if your image model accepts longer prompts.
+                                        </p>
+                                    </div>
+                                )}
+                                {!isComfy && (() => {
+                                    const parsedBody = parseCustomBody(config.customBody);
+                                    const bodyError = 'error' in parsedBody ? parsedBody.error : null;
+                                    return (
+                                        <div className="xl:col-span-2">
+                                            <label className="block text-[11px] text-text-dim uppercase tracking-wider mb-1">
+                                                Custom body
+                                            </label>
+                                            <textarea
+                                                value={config.customBody ?? ''}
+                                                onChange={(e) => handleFieldChange('customBody', e.target.value || undefined)}
+                                                placeholder={'{\n  "top_a": 0.2,\n  "provider": { "order": ["DeepInfra"] }\n}'}
+                                                rows={4}
+                                                spellCheck={false}
+                                                className={`w-full bg-surface border px-3 py-2 text-xs text-text-primary placeholder:text-text-dim/40 font-mono focus:outline-none resize-y ${bodyError ? 'border-danger/60 focus:border-danger' : 'border-border focus:border-terminal'}`}
+                                            />
+                                            <p className={`text-[10px] mt-1 leading-relaxed ${bodyError ? 'text-danger' : 'text-text-dim'}`}>
+                                                {bodyError
+                                                    ? `Not sent: ${bodyError}`
+                                                    : <>JSON merged into every request to this provider, overriding the app's values. Set a field to <code>null</code> to remove it. <code>messages</code>, <code>contents</code> and <code>stream</code> can't be changed. Image requests use it too (e.g. <code>{'{"size": "1024x1024"}'}</code>); only <code>prompt</code> is fixed there.</>}
+                                            </p>
+                                        </div>
+                                    );
+                                })()}
+                                <div data-ui="provider-actions" className="pt-2 xl:col-span-2 grid grid-cols-1 xl:grid-cols-2 gap-x-6 gap-y-3 items-start">
                                   <div>
                                     <button
                                         onClick={handleTest}

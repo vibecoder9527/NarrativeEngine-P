@@ -2,9 +2,13 @@ import { useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
 import { Save, Loader2, Zap, Scroll, Search, Package, Dices } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { isBlockEnabled } from '../../services/turn/blockEnablement';
+import type { AiTier } from '../../types';
 import { toast } from '../Toast';
 import { OneShotInjectorButton } from '../OneShotInjectorButton';
 import { AbsoluteCommandButton } from '../AbsoluteCommandButton';
+import { TravelButton } from '../TravelButton';
+import { AbandonJourneyChip } from './AbandonJourneyChip';
 import { useTranslation } from '../../i18n/useTranslation';
 import { readRegion, subscribeToRegion, type RegisteredChromeEntry } from '../../services/mods/mounts/mountRegistry';
 import { registerComposerBuiltins, COMPOSER_BUILTIN_ID_SET } from '../../services/mods/mounts/composerBuiltins';
@@ -87,16 +91,18 @@ export function ChatActionStrip({
     const armedLoot = useAppStore(s => s.armedLoot);
     const openLootRollModal = useAppStore(s => s.openLootRollModal);
     const { t } = useTranslation();
+    const combatActive = useAppStore(s => !!s.combatSession);
 
     const ordered = useComposerActions();
 
     return (
-        <div className="px-2 md:px-4 pb-1 flex gap-2 overflow-x-auto no-scrollbar">
+        <div data-ui="composer-actions" className="px-2 md:px-4 pb-1 flex gap-2 overflow-x-auto no-scrollbar">
             {ordered.map((entry) => {
                 if (entry.renderer === 'builtin' && COMPOSER_BUILTIN_ID_SET.has(entry.entryId)) {
                     return renderComposerBuiltin(entry.entryId, {
                         t: t as unknown as (key: string, vars?: Record<string, string | number>) => string,
                         isStreaming,
+                        combatActive,
                         isSaving,
                         messagesCount,
                         onForceSave,
@@ -125,6 +131,10 @@ export function ChatActionStrip({
                     />
                 );
             })}
+            {/* WO 6.5 §4 — the Abandon journey chip. Renders only while a
+                journey is active. A movement system you cannot leave is a
+                trap. Placed at the end so it never displaces built-ins. */}
+            <AbandonJourneyChip />
         </div>
     );
 }
@@ -158,13 +168,14 @@ const NO_LAST_GOOD: { current: ChromeState | undefined } = { current: undefined 
 function renderComposerBuiltin(id: string, deps: {
     t: (key: string, vars?: Record<string, string | number>) => string;
     isStreaming: boolean;
+    combatActive: boolean;
     isSaving: boolean;
     messagesCount: number;
     onForceSave: () => void;
     onTrim: () => void;
     onOpenOoc: () => void;
     onOpenArchive: () => void;
-    settings: { deepContextSearch?: boolean } | null;
+    settings: { aiTier?: AiTier; moduleEnabled?: Record<string, boolean> } | null;
     context: { lootTree?: unknown } | null;
     activeCampaignId: string | null;
     deepArmed: boolean;
@@ -194,7 +205,7 @@ function renderComposerBuiltin(id: string, deps: {
                 <button
                     key="trim"
                     onClick={deps.onTrim}
-                    disabled={deps.isStreaming || deps.messagesCount < 6}
+                    disabled={deps.isStreaming || deps.combatActive || deps.messagesCount < 6}
                     className="flex-shrink-0 flex items-center gap-1.5 bg-void border border-terminal/30 hover:border-terminal text-terminal text-[10px] sm:text-[11px] uppercase tracking-wider px-3 h-[32px] rounded-sm transition-all hover:bg-terminal/5 disabled:opacity-30 disabled:cursor-not-allowed whitespace-nowrap"
                     title="Trim history"
                 >
@@ -203,7 +214,8 @@ function renderComposerBuiltin(id: string, deps: {
                 </button>
             );
         case 'deepSearch':
-            return deps.settings?.deepContextSearch ? (
+            // Shown when Deep Archive Search is on in Block View (its only switch).
+            return isBlockEnabled('deepScan', deps.settings?.aiTier, deps.settings?.moduleEnabled) ? (
                 <button
                     key="deepSearch"
                     onClick={() => deps.setDeepArmed(!deps.deepArmed)}
@@ -271,6 +283,10 @@ function renderComposerBuiltin(id: string, deps: {
             return deps.activeCampaignId ? <OneShotInjectorButton key="oneShot" /> : null;
         case 'absoluteCommand':
             return deps.activeCampaignId ? <AbsoluteCommandButton key="absoluteCommand" /> : null;
+        case 'travel':
+            // WO 3.1 §2 — TRAVEL is a first-class composer entry point. Only
+            // render when a campaign is active, matching oneShot/absoluteCommand.
+            return deps.activeCampaignId ? <TravelButton key="travel" /> : null;
         case 'askGm':
             return (
                 <button

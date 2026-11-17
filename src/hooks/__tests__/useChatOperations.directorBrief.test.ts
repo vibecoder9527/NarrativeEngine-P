@@ -23,7 +23,7 @@ import type { AppSettings, GameContext, CondenserState, EndpointConfig } from '.
 // ── Mocks (hoisted by vitest) ────────────────────────────────────────────────
 
 const runTurnMock = vi.fn();
-const commitPendingTurnMock = vi.fn(async () => {});
+const commitPendingTurnMock = vi.fn(async (..._args: unknown[]) => {});
 const debouncedSaveCampaignStateMock = vi.fn();
 
 vi.mock('../../services/turn/turnOrchestrator', () => ({
@@ -84,6 +84,9 @@ vi.mock('../../store/useAppStore', () => {
         clearArmedLoot: vi.fn(),
         armedOneShot: null,
         setArmedOneShot: vi.fn(),
+        armedGalleryRecall: null,
+        setArmedGalleryRecall: vi.fn(),
+        addGalleryUpload: vi.fn(),
         armedAbsoluteCommand: null,
         setArmedAbsoluteCommand: vi.fn(),
         divergenceRegister: undefined,
@@ -300,5 +303,65 @@ describe('useChatOperations — Director Brief UI state (WO-05)', () => {
         // Resume so the paused runTurn can complete (the test's runTurn mock
         // doesn't observe the outer abort — it just awaits the resume promise).
         await act(async () => { resume(); await sendPromise; });
+    });
+});
+// Keyword recall shares the same send lifecycle as manual gallery recalls.
+describe('useChatOperations — gallery keyword recall', () => {
+    it('passes matching typed text to recall but never matches an attachment caption', async () => {
+        const { useAppStore } = await import('../../store/useAppStore');
+        const state = useAppStore.getState();
+        const previous = state.context.galleryUploads;
+        state.context.galleryUploads = [{
+            id: 'cloak', source: 'uploaded', title: 'Cloak', caption: 'A red cloak.',
+            imageUrl: '/cloak.png', createdAt: 1, autoInjectKeyword: 'cloak',
+        }];
+        try {
+            vi.clearAllMocks();
+            wireRunTurnToSettleImmediately();
+            const args = { ...baseArgs(), input: 'I wear my CLOAK.' };
+            const { result, rerender } = renderHook(() => useChatOperations(args));
+            await act(async () => { await result.current.handleSend(); });
+            expect(runTurnMock.mock.calls[0][0].armedGalleryRecall).toEqual([
+                { id: 'cloak', title: 'Cloak', caption: 'A red cloak.' },
+            ]);
+            args.input = 'I look around.';
+            Object.assign(args, { takeAttachment: () => ({ caption: 'A cloak', localPath: '/other.png' }) });
+            rerender();
+            await act(async () => { await result.current.handleSend(); });
+            expect(runTurnMock.mock.calls[1][0].armedGalleryRecall).toBeNull();
+        } finally {
+            state.context.galleryUploads = previous;
+        }
+    });
+});
+
+// The next turn must be built from the store as it is AFTER the previous turn's
+// commit. A snapshot taken before it fed the writer the state one commit behind.
+describe('useChatOperations — reads the store after the commit', () => {
+    it('builds the turn from the post-commit NPCs, context and on-stage cast', async () => {
+        const { useAppStore } = await import('../../store/useAppStore');
+        const getState = vi.mocked(useAppStore.getState);
+        const before = getState();
+        const committed = {
+            ...before,
+            context: { ...before.context, agencyDigest: 'Sanna left town.' },
+            npcLedger: [{ id: 'n1', name: 'Sanna' }],
+            onStageNpcIds: ['n1'],
+        } as any;
+        vi.clearAllMocks();
+        commitPendingTurnMock.mockImplementationOnce(async () => {
+            getState.mockImplementation(() => committed);
+        });
+        try {
+            wireRunTurnToSettleImmediately();
+            const { result } = renderHook(() => useChatOperations(baseArgs()));
+            await act(async () => { await result.current.handleSend(); });
+            const state = runTurnMock.mock.calls[0][0];
+            expect(state.context.agencyDigest).toBe('Sanna left town.');
+            expect(state.npcLedger).toEqual([{ id: 'n1', name: 'Sanna' }]);
+            expect(state.onStageNpcIds).toEqual(['n1']);
+        } finally {
+            getState.mockImplementation(() => before);
+        }
     });
 });

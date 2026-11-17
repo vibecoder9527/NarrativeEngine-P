@@ -45,7 +45,7 @@ export function fixtureSettings(): AppSettings {
         debugMode: false,
         aiTier: 'pro',
         matureMode: false,
-        rulesBudgetPct: 10,
+        rulesBudgetPct: 0.10,
         autoCondenseEnabled: false,
         autoArchiveStaleNPCsTurns: 0,
         moduleEnabled: {},
@@ -91,7 +91,7 @@ export function fixtureContext(): GameContext {
         worldEventConfig: { initialDC: 498, dcReduction: 2, who: [], where: [], why: [], what: [] },
         agencyDigest: '',
         arcDigest: '',
-    } as GameContext;
+    } as unknown as GameContext;
 }
 
 export function fixtureHistory(): ChatMessage[] {

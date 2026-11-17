@@ -1,6 +1,8 @@
 import type { LoreChunk } from '../../types';
 import type { TurnState } from '../turn/turnOrchestrator';
 import { retrieveRelevantLore } from '../lore/loreRetriever';
+import { normalizeLoreDepth } from '../lore/loreBudget';
+import { retrievalBudget } from '../payload/contextAllocation';
 import { retrieveRelevantRules } from '../rules/rulesRetriever';
 import type { SemanticCandidates } from './semanticCandidates';
 
@@ -12,7 +14,8 @@ export type LoreRulesResult = {
 
 export function gatherLoreAndRules(
     state: TurnState,
-    semanticCandidates: SemanticCandidates
+    semanticCandidates: SemanticCandidates,
+    recommendedLoreIds?: string[],
 ): LoreRulesResult {
     const { input, messages, loreChunks, context } = state;
     const { semanticLoreIds, semanticRuleIds } = semanticCandidates;
@@ -21,8 +24,10 @@ export function gatherLoreAndRules(
         ? messages.slice(state.condenser.condensedUpToIndex + 1)
         : messages;
 
+    const loreDepth = normalizeLoreDepth(state.settings.loreDepth);
+    const loreBudget = retrievalBudget(state.settings, 'lore');
     const relevantLore = loreChunks.length > 0
-        ? retrieveRelevantLore(loreChunks, context.canonState, context.headerIndex, input, 1200, messages, semanticLoreIds, state.settings.retrievalAlgorithm ?? 'idf-rrf')
+        ? retrieveRelevantLore(loreChunks, context.canonState, context.headerIndex, input, loreBudget, messages, semanticLoreIds, state.settings.retrievalAlgorithm ?? 'idf-rrf', recommendedLoreIds, loreDepth)
         : undefined;
 
     const rulesBudget = Math.floor(

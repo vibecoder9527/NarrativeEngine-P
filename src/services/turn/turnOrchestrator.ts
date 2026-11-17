@@ -1,5 +1,5 @@
 import { useAppStore } from '../../store/useAppStore';
-import type { AppSettings, GameContext, ChatMessage, NPCEntry, LoreChunk, CondenserState, ArchiveIndexEntry, TimelineEvent, EndpointConfig, ProviderConfig, ArchiveChapter, SamplingConfig, PipelinePhase, DivergenceRegister, InventoryProposal, PayloadTrace, SemanticFact } from '../../types';
+import type { AppSettings, GameContext, ChatMessage, NPCEntry, LoreChunk, CondenserState, ArchiveIndexEntry, TimelineEvent, EndpointConfig, ProviderConfig, ArchiveChapter, SamplingConfig, PipelinePhase, DivergenceRegister, InventoryProposal, PayloadTrace, SemanticFact, ArmedGalleryRecall, CombatProposal, AbilityProposal } from '../../types';
 import type { OneShotEventId } from '../oneshot/oneShotEvents';
 import { createTurnContext } from './turnContext';
 import { buildHostFacade } from './hostFacade';
@@ -23,6 +23,7 @@ export type TurnCallbacks = {
     addMessage: (msg: ChatMessage) => void;
     updateLastAssistant: (content: string) => void;
     updateLastMessage: (patch: Partial<ChatMessage>) => void;
+    updateMessageById?: (id: string, patch: Partial<ChatMessage>) => void;
     /**
      * Patches the LAST assistant message (scans back from the tail). Use this
      * instead of `updateLastMessage` whenever the patch is meant for the
@@ -61,6 +62,8 @@ export type TurnCallbacks = {
     /** Stage a GM-proposed inventory change for user confirmation (Phase 6). The
      *  proposal does not mutate inventory until the user confirms it in the UI. */
     stageInventoryProposal?: (proposal: InventoryProposal) => void;
+    stageCombatProposal?: (proposal: CombatProposal) => void;
+    stageAbilityProposal?: (proposal: Omit<AbilityProposal, 'campaignId'>) => void;
     /** WO-05: Director phase UI hook. Fires 'running' just before the Director
      *  call begins and 'done' after it settles (success, abort, timeout, or
      *  parse-failure — `runDirectorBrief` always returns). The UI uses this to
@@ -91,6 +94,14 @@ export type TurnCallbacks = {
 export type TurnState = {
     input: string;
     displayInput: string;
+    /** Vision v1.5 — local asset path of an image attached to this turn. Carried
+     *  through so the user bubble can render a thumbnail. Purely cosmetic: the
+     *  caption is already inline in `input`/`displayInput`. */
+    attachmentUrl?: string;
+    /** Image Gallery — entries the player armed for this turn. Injected by
+     *  `applyEngineRolls` after the history capture, so they steer this turn
+     *  without persisting. Consumed and cleared by the sender, like `armedOneShot`. */
+    armedGalleryRecall?: ArmedGalleryRecall[] | null;
     settings: AppSettings;
     context: GameContext;
     messages: ChatMessage[];
@@ -149,6 +160,8 @@ export type TurnState = {
      *  combines this signal with the turn's abort signal via `AbortSignal.any`
      *  so an outer stop still aborts the Director (preserves WO-04 behavior). */
     directorSkipController?: AbortController | null;
+    combatToolAllowed?: boolean;
+    abilityToolAllowed?: boolean;
 };
 
 
@@ -174,6 +187,7 @@ export async function runTurn(
     const ctx = createTurnContext({
         input,
         displayInput,
+        attachmentUrl: state.attachmentUrl,
         locationLedger: useAppStore.getState().locationLedger ?? [],
         npcLedger: npcLedger ?? [],
     });

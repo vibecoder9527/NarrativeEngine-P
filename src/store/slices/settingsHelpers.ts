@@ -1,10 +1,16 @@
+import { DEFAULT_SCENE_RECALL_BUDGET, normalizeSceneRecallBudget } from '../../services/archive-memory/recallBudget';
 import type { AppSettings, LLMProvider, AIPreset, ApiFormat, AiTier } from '../../types';
 import { set as idbSet } from 'idb-keyval';
 import { encryptSettingsProviders } from '../../services/infrastructure/settingsCrypto';
 import { uid } from '../../utils/uid';
+import { DEFAULT_STORY_TIMEOUT_SECONDS, normalizeStoryTimeoutSeconds } from '../../services/llm/timeouts';
 import { toast } from '../../components/Toast';
 import { applyLocale, detectLocale, isLocaleCode } from '../../i18n';
 import { getBuiltinTokenCap } from '../../services/payload/contributions/builtins';
+import { migratePresetSlotThinking } from './slotThinking';
+import { normalizeLoreDepth } from '../../services/lore/loreBudget';
+import { normalizeContextAllocation } from '../../services/payload/contextAllocation';
+import { READING_DEFAULTS, clampReadingSize, normalizeReadingFont, normalizeReadingLeading, normalizeReadingWidth, normalizeReadingAlign } from '../../components/chat/readingPrefs';
 
 import { API_BASE as API } from '../../lib/apiBase';
 
@@ -76,6 +82,7 @@ export const defaultPreset: AIPreset = {
     utilityAIProviderId: '',
     auxiliaryAIProviderId: '',
     imageAIProviderId: '',
+    visionAIProviderId: '',
 };
 
 export const defaultSettings: AppSettings = {
@@ -99,10 +106,15 @@ export const defaultSettings: AppSettings = {
     rulesBudgetPct: 0.10,
     autoGenerateRuleKeywords: true,
     utilityTimeoutSeconds: 45,
+    storyTimeoutSeconds: DEFAULT_STORY_TIMEOUT_SECONDS,
     enableArchivePlanner: false,
     retrievalAlgorithm: 'idf-rrf',
+    loreDepth: 'balanced',
     archiveRecallDepth: 'standard',
+    sceneRecallBudget: DEFAULT_SCENE_RECALL_BUDGET,
     uiScale: 1.0,
+    ...READING_DEFAULTS,
+    betaUi: false,
     imageStylePrompt: '',
     imageNegativePrompt: '',
     showPcTab: true,
@@ -128,6 +140,21 @@ export function systemTheme(): 'light' | 'dark' {
 // helper from one place. Implementation lives in src/i18n (it must stay free of
 // store imports — see the note at the top of that file).
 export { applyLocale };
+
+/**
+ * Beta UI: project the opt-in flag onto the document as `data-ui="beta"`.
+ *
+ * Every beta rule in `src/styles/beta.css` is nested under that attribute, so
+ * flipping it off restores the classic UI exactly — there is no second
+ * component tree to drift out of sync, and no markup is conditional on it.
+ * The attribute is REMOVED rather than set to "classic" so the default
+ * document is byte-identical to a build that never had the flag.
+ */
+export function applyBetaUi(on: boolean): void {
+    const html = document.documentElement;
+    if (on) html.setAttribute('data-ui', 'beta');
+    else html.removeAttribute('data-ui');
+}
 
 export function applyUIScale(scale: number): void {
     const html = document.documentElement;
@@ -207,6 +234,30 @@ function migrateModuleTokens(raw: unknown): Record<string, number> | undefined {
  *     extract unique configs into providers[] and rewrite presets to reference by id.
  *  3. Pre-preset legacy (providers?/endpoint/apiKey/modelName) — synthesize one provider + preset.
  */
+/**
+ * Settings keys that exist only so old saves can be migrated into `presets`
+ * and `providers`. They are read from `raw` above and deliberately not
+ * returned.
+ */
+type LegacyMigrationOnlySettingsKey =
+    | 'activeProviderId' | 'endpoint' | 'apiKey' | 'modelName'
+    | 'imageApiEndpoint' | 'imageApiKey' | 'imageApiModel';
+
+/**
+ * Every other `AppSettings` key must appear in the literal `migrateSettings`
+ * returns, even when its value is `undefined`.
+ *
+ * This function rebuilds settings field by field, so a key with no line here
+ * is silently dropped on every load: the user's choice survives until the next
+ * launch and then reverts. That has happened twice — `moduleEnabled` and
+ * `modLoadOrder` in Phase 8.5, then `stImportAdaptation` — and each time the
+ * only symptom was a toggle that would not stay on. With this constraint a new
+ * field without a line here fails `tsc -b` instead.
+ */
+type MigratedSettingsShape = {
+    [K in Exclude<keyof AppSettings, LegacyMigrationOnlySettingsKey>]-?: unknown;
+};
+
 export function migrateSettings(data: Record<string, unknown>): AppSettings {
     const raw = (data.settings || data) as Record<string, unknown>;
 
@@ -231,6 +282,8 @@ export function migrateSettings(data: Record<string, unknown>): AppSettings {
             streamingEnabled: config.streamingEnabled ?? true,
             apiFormat: config.apiFormat || 'openai',
             thinkingEffort: config.thinkingEffort,
+            ...(config.serviceTier === 'flex' || config.serviceTier === 'priority' ? { serviceTier: config.serviceTier } : {}),
+            ...(typeof config.customBody === 'string' && config.customBody.trim() ? { customBody: config.customBody } : {}),
             ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
             // Preserve native ComfyUI config; the reconstruction above would otherwise
             // silently drop it and every ComfyUI provider would fall back to the built-in graph.
@@ -242,7 +295,7 @@ export function migrateSettings(data: Record<string, unknown>): AppSettings {
         // Include the Comfy config so two workflows aimed at the same endpoint/model
         // (e.g. built-in vs a pasted API workflow) are not collapsed into one provider.
         const comfy = p.comfyUi ? JSON.stringify(p.comfyUi) : '';
-        return `${p.endpoint}|${p.modelName}|${p.apiKey}|${p.apiFormat || 'openai'}|${p.maxOutputTokens ?? ''}|${comfy}`;
+        return `${p.endpoint}|${p.modelName}|${p.apiKey}|${p.apiFormat || 'openai'}|${p.maxOutputTokens ?? ''}|${p.serviceTier ?? ''}|${p.customBody ?? ''}|${comfy}`;
     }
 
     function getOrAddProvider(config: any): string {
@@ -289,10 +342,11 @@ export function migrateSettings(data: Record<string, unknown>): AppSettings {
             const utilityAIProviderId = p.utilityAIProviderId || getOrAddProvider(p.utilityAI) || '';
             const auxiliaryAIProviderId = p.auxiliaryAIProviderId || getOrAddProvider(p.auxiliaryAI) || '';
             const imageAIProviderId = p.imageAIProviderId || getOrAddProvider(p.imageAI) || '';
+            const visionAIProviderId = p.visionAIProviderId || getOrAddProvider(p.visionAI) || '';
 
             // Strip legacy inline endpoint configs; keep everything else (id, name, sampling, etc.)
-            const { storyAI, summarizerAI, utilityAI, auxiliaryAI, imageAI, ...presetRest } = p;
-            void storyAI; void summarizerAI; void utilityAI; void auxiliaryAI; void imageAI;
+            const { storyAI, summarizerAI, utilityAI, auxiliaryAI, imageAI, visionAI, ...presetRest } = p;
+            void storyAI; void summarizerAI; void utilityAI; void auxiliaryAI; void imageAI; void visionAI;
             return {
                 ...presetRest,
                 storyAIProviderId,
@@ -300,6 +354,7 @@ export function migrateSettings(data: Record<string, unknown>): AppSettings {
                 utilityAIProviderId,
                 auxiliaryAIProviderId,
                 imageAIProviderId,
+                visionAIProviderId,
             } as AIPreset;
         });
     } else {
@@ -336,6 +391,7 @@ export function migrateSettings(data: Record<string, unknown>): AppSettings {
             utilityAIProviderId: '',
             auxiliaryAIProviderId: '',
             imageAIProviderId: '',
+    visionAIProviderId: '',
         }];
 
         // Carry over legacy image endpoint config into its own provider if present
@@ -364,6 +420,9 @@ export function migrateSettings(data: Record<string, unknown>): AppSettings {
         }
     }
 
+    // Thinking moved from the provider to the preset slot; seed slots that predate it.
+    presets = presets.map(preset => migratePresetSlotThinking(preset, providers));
+
     return {
         presets,
         activePresetId: (raw.activePresetId as string) || presets[0].id,
@@ -371,6 +430,7 @@ export function migrateSettings(data: Record<string, unknown>): AppSettings {
         contextLimit: (raw.contextLimit as number) ?? 4096,
         debugMode: (raw.debugMode as boolean) ?? false,
         theme: (raw.theme as 'light' | 'dark' | 'system') ?? 'light',
+        combatEffects: (raw.combatEffects === 'subtle' ? 'subtle' : raw.combatEffects === 'enhanced' ? 'enhanced' : 'off') as AppSettings['combatEffects'],
         // First run only: seed from the browser. Once a locale is stored — even
         // 'en' — it is an explicit choice and is never auto-changed again.
         locale: isLocaleCode(raw.locale) ? raw.locale : detectLocale(),
@@ -385,13 +445,23 @@ export function migrateSettings(data: Record<string, unknown>): AppSettings {
         rulesBudgetPct: (raw.rulesBudgetPct as number) ?? 0.10,
         autoGenerateRuleKeywords: (raw.autoGenerateRuleKeywords as boolean) ?? true,
         utilityTimeoutSeconds: (raw.utilityTimeoutSeconds as number) ?? 45,
+        storyTimeoutSeconds: normalizeStoryTimeoutSeconds(raw.storyTimeoutSeconds),
         verboseUtilityLogging: raw.verboseUtilityLogging as boolean,
         enableArchivePlanner: (raw.enableArchivePlanner as boolean) ?? false,
         retrievalAlgorithm: (raw.retrievalAlgorithm as 'classic' | 'idf-rrf') ?? 'idf-rrf',
+        loreDepth: normalizeLoreDepth(raw.loreDepth),
         archiveRecallDepth: (raw.archiveRecallDepth as 'lean' | 'standard' | 'deep') ?? 'standard',
+        sceneRecallBudget: normalizeSceneRecallBudget(raw.sceneRecallBudget),
+        contextAllocation: normalizeContextAllocation(raw.contextAllocation),
         matureMode: (raw.matureMode as boolean) ?? false,
         aiTier: raw.aiTier as AiTier | undefined,
         uiScale: (raw.uiScale as number) ?? 1.0,
+        readingFont: normalizeReadingFont(raw.readingFont),
+        readingSize: clampReadingSize(raw.readingSize),
+        readingLeading: normalizeReadingLeading(raw.readingLeading),
+        readingWidth: normalizeReadingWidth(raw.readingWidth),
+        readingAlign: normalizeReadingAlign(raw.readingAlign),
+        betaUi: (raw.betaUi as boolean) ?? false,
         embeddingModel: raw.embeddingModel as ('standard' | 'high') | undefined,
         imageStylePrompt: (raw.imageStylePrompt as string) ?? '',
         imageNegativePrompt: (raw.imageNegativePrompt as string) ?? '',
@@ -404,6 +474,9 @@ export function migrateSettings(data: Record<string, unknown>): AppSettings {
         lodImportanceBonus: (raw.lodImportanceBonus as number) ?? 2,
         lodElevateScenes: (raw.lodElevateScenes as number) ?? 2,
         lodSlottedMaxPerScene: (raw.lodSlottedMaxPerScene as number) ?? 2,
+        // Written by the Global Settings toggle and read by the import wizard,
+        // but it had no line here, so it switched itself off on every launch.
+        stImportAdaptation: (raw.stImportAdaptation as boolean) ?? false,
 
         // ── Mod state (Phase 8.5) ──────────────────────────────────────────
         //
@@ -421,7 +494,7 @@ export function migrateSettings(data: Record<string, unknown>): AppSettings {
         modLoadOrder: Array.isArray(raw.modLoadOrder)
             ? (raw.modLoadOrder as unknown[]).filter((id): id is string => typeof id === 'string')
             : undefined,
-    };
+    } satisfies MigratedSettingsShape;
 }
 
 // Debounced save to avoid hammering the API on rapid changes
@@ -435,10 +508,15 @@ export function debouncedSaveSettings(settings: AppSettings, activeCampaignId: s
         idbSet('nn_settings', { settings: encryptedSettings, activeCampaignId })
             .catch((e) => { console.error(e); toast.error('Failed to save settings to browser storage'); });
 
+        // The server copy gets the same encrypted providers as browser storage.
+        // It used to receive the plaintext object, and the server's strip only
+        // knew the legacy per-preset shape, so provider keys were written to
+        // data/settings.json in the clear. The server now blanks every apiKey
+        // it sees; sending ciphertext means no key leaves the browser either way.
         fetch(`${API}/settings`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ settings, activeCampaignId }),
+            body: JSON.stringify({ settings: encryptedSettings, activeCampaignId }),
         }).catch((e) => { console.error(e); toast.warning('Settings saved locally but server backup failed'); });
     }, 500);
 }

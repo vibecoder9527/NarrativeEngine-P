@@ -1,14 +1,16 @@
 import type { ChatMessage, NPCEntry, SceneStakes, PipelinePhase } from '../../types';
+import { settleCombatNotesOnCommit } from '../combat/combatCommitHooks';
 import type { TurnCallbacks, TurnState } from './turnOrchestrator';
 import type { TurnContext } from './turnContext';
 import type { OpenAIMessage } from '../llm/llmService';
 import type { PromptInterceptionResult } from '../mods/interceptors';
 import { runPostTurnPipeline } from './postTurnPipeline';
 import { classifySceneStakes } from './sceneStakesTag';
-import { tierAllows } from './aiTier';
+import { isBlockEnabled } from './blockEnablement';
 import { shouldCondense, computeTrimIndex, getCondenseBudgetRatio } from '../archive-memory/condenser';
 import { toast } from '../../components/Toast';
 import { useAppStore } from '../../store/useAppStore';
+import { applyActiveSlotThinking } from '../../store/slices/slotThinking';
 import { saveCampaignState } from '../../store/campaignStore';
 import { API_BASE } from '../../lib/apiBase';
 import { buildHostFacade, hasHostModelRole } from './hostFacade';
@@ -18,7 +20,7 @@ import { emitCoreEvent, emitCoreEventLazy } from '../mods/events';
 // Lost on crash — that's OK. Relaunch reconciliation rebuilds from the live
 // store (no "next turn's messages" exist after a crash, so live == snapshot).
 interface PendingTurnSnapshot {
-    turnState: TurnState;               // ORIGINAL reference — do NOT rebuild from live
+    turnState: TurnState;               // ORIGINAL reference — do NOT rebuild from live (the commit re-reads only the campaign's accumulated state: withLiveCampaignState)
     messages: ChatMessage[];              // messages at swipe-1 completion time (frozen)
     cachedPayload: OpenAIMessage[];      // for swipes 2–5 (sanitizePayloadForApi(false))
     displayInput: string;                // user's display input for this turn
@@ -289,6 +291,9 @@ export function buildCommitCallbacks(
             // wire it for parity so a late proposal doesn't crash.
             window.dispatchEvent(new CustomEvent('stage-inventory-proposal', { detail: proposal }));
         },
+        stageCombatProposal: (proposal) => {
+            useAppStore.getState().setCombatProposal(proposal);
+        },
     };
 }
 
@@ -374,7 +379,7 @@ async function runCommitPendingTurn(): Promise<void> {
     if (!variant.tagPresent) {
         const utilityProvider = hasHostModelRole(facade, 'utility') ? undefined : commitState.getUtilityEndpoint?.();
         const aiTier = facade.config.aiTier;
-        if ((utilityProvider || hasHostModelRole(facade, 'utility')) && tierAllows(aiTier, 'sceneStakesClassify')) {
+        if ((utilityProvider || hasHostModelRole(facade, 'utility')) && isBlockEnabled('sceneStakesClassify', aiTier, facade.config.moduleEnabled)) {
             try {
                 const recentScene = (snapshot?.messages ?? messages).slice(-3).map(m => {
                     const role = m.role === 'assistant' ? 'GM' : m.role.toUpperCase();
@@ -393,6 +398,7 @@ async function runCommitPendingTurn(): Promise<void> {
     facade.write.updateContext({ lastSceneStakes: sceneStakes });
 
     const snapshotMessages = commitState.getMessages();
+    const pipelineState = withLiveCampaignState(commitState, useAppStore.getState());
 
     // Durable-commit v1: did the scene actually reach long-term memory? Only then
     // may the turn be retired. Pre-fix this was assumed — the markers were cleared
@@ -406,7 +412,7 @@ async function runCommitPendingTurn(): Promise<void> {
         // boundary) to the post-turn pipeline. Thread-only — the pipeline does
         // NOT yet read it; Project 4 will swap selected reads to bus fields.
         const result = await runPostTurnPipeline(
-            commitState, commitCallbacks, text, snapshotMessages, snapshot?.turnContext,
+            pipelineState, commitCallbacks, text, snapshotMessages, snapshot?.turnContext,
             { verifyExistingScene: pendingMsg.commitFailed === true },
         );
         // A pipeline that reports nothing (older signature / test doubles) is taken
@@ -461,6 +467,7 @@ async function runCommitPendingTurn(): Promise<void> {
     // normal historical message. Flush immediately (commit path should not debounce).
     retirePendingMessage(pendingMsg.id, activeCampaignId);
     clearPendingTurnSnapshot();
+    settleCombatNotesOnCommit({ messageId: pendingMsg.id, messageTimestamp: pendingMsg.timestamp, sceneStakes });
 
     // Phase 3.2 / `EVENTS.md` §6.4 — the single point at which a pending turn
     // becomes ordinary history, downstream of `runPostTurnPipeline`, so every
@@ -537,6 +544,27 @@ function commitStateCampaignId(
     return snapshot?.activeCampaignId || store.activeCampaignId || '';
 }
 
+// The snapshot's TurnState was captured when the turn STARTED. The campaign's own data
+// has moved since: the stakes written just above, the digests, NPCs the player edited
+// or an earlier commit updated, the scene list. Reading those from the snapshot made
+// the agency tick use the previous turn's stakes and append to a digest the prologue
+// had already cleared, and let the NPC agency fill roll an NPC a second time. The
+// turn's own input and messages stay from the snapshot. Same campaign only.
+function withLiveCampaignState(state: TurnState, live: ReturnType<typeof useAppStore.getState>): TurnState {
+    if (!state.activeCampaignId || live.activeCampaignId !== state.activeCampaignId) return state;
+    return {
+        ...state,
+        context: live.context ?? state.context,
+        npcLedger: live.npcLedger ?? state.npcLedger,
+        archiveIndex: live.archiveIndex ?? state.archiveIndex,
+        loreChunks: live.loreChunks ?? state.loreChunks,
+        timeline: live.timeline ?? state.timeline,
+        chapters: live.chapters ?? state.chapters,
+        divergenceRegister: live.divergenceRegister ?? state.divergenceRegister,
+        onStageNpcIds: live.onStageNpcIds ?? state.onStageNpcIds,
+    };
+}
+
 // ── Rebuild TurnState from the live store (crash recovery path) ────────
 // Used when pendingCommit is true on launch but the in-memory snapshot was
 // lost (Electron/renderer death). At relaunch, no "next turn's messages"
@@ -575,7 +603,8 @@ export function rebuildStateFromLiveStore(
         getUtilityEndpoint: () => store.getActiveUtilityEndpoint(),
         getFreshAuxiliaryProvider: () => {
             const aux = store.getActiveAuxiliaryEndpoint?.();
-            return aux?.modelName ? aux : store.getActiveStoryEndpoint();
+            // A story fallback is still doing the auxiliary job, so it takes the auxiliary slot's thinking.
+            return aux?.modelName ? aux : applyActiveSlotThinking(store.settings, 'auxiliary', store.getActiveStoryEndpoint());
         },
         getRawAuxiliaryProvider: () => store.getActiveAuxiliaryEndpoint(),
         getRawSummariserProvider: () => store.getActiveSummarizerEndpoint(),

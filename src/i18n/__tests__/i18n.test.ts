@@ -105,11 +105,12 @@ describe('plurals (Locked Decision 7)', () => {
         try {
             LOCALES.ru = {
                 ...original,
+                // Plural-form keys are not in the English key set, so the map is widened.
                 strings: {
                     'settings.language.untranslated.one': '{{count}} строка',
                     'settings.language.untranslated.few': '{{count}} строки',
                     'settings.language.untranslated.many': '{{count}} строк',
-                },
+                } as typeof original.strings,
             };
             // Russian: 1 → one, 2-4 → few, 5+ → many. Naive interpolation would
             // produce visibly broken Russian for two of these three.
@@ -130,7 +131,7 @@ describe('plurals (Locked Decision 7)', () => {
                     'settings.language.untranslated.one': '{{count}} pozycja',
                     'settings.language.untranslated.few': '{{count}} pozycje',
                     'settings.language.untranslated.many': '{{count}} pozycji',
-                },
+                } as typeof original.strings,
             };
             // Polish: 1 → one, 2-4 → few, 5+ → many.
             expect(translateIn('pl', 'settings.language.untranslated', { count: 1 })).toBe('1 pozycja');
@@ -279,16 +280,21 @@ describe('registry', () => {
                 get: () => langs[0],
             });
         };
-        stub(['zh-TW']);
-        expect(detectLocale()).toBe('zh-TW');
-        stub(['zh-Hant-TW', 'en-US']);
-        expect(detectLocale()).toBe('zh-TW');
-        stub(['zh-HK']);
-        expect(detectLocale()).toBe('zh-TW');
-        stub(['zh-CN']);
-        expect(detectLocale()).toBe('en');
-        stub(['en-US']);
-        expect(detectLocale()).toBe('en');
+        try {
+            stub(['zh-TW']);
+            expect(detectLocale()).toBe('zh-TW');
+            stub(['zh-Hant-TW', 'en-US']);
+            expect(detectLocale()).toBe('zh-TW');
+            stub(['zh-HK']);
+            expect(detectLocale()).toBe('zh-TW');
+            stub(['zh-CN']);
+            expect(detectLocale()).toBe('en');
+            stub(['en-US']);
+            expect(detectLocale()).toBe('en');
+        } finally {
+            Reflect.deleteProperty(globalThis.navigator, 'languages');
+            Reflect.deleteProperty(globalThis.navigator, 'language');
+        }
     });
 });
 
@@ -303,8 +309,11 @@ describe('coverage counter', () => {
         expect(countUntranslated('ko')).toBe(total - done);
     });
 
-    it('reports Traditional Chinese (Taiwan) as fully covered', () => {
-        expect(countUntranslated('zh-TW')).toBe(0);
+    it('counts the Traditional Chinese keys that still need translation', () => {
+        const total = Object.keys(en).length;
+        const done = Object.keys(LOCALES['zh-TW'].strings).length;
+        expect(done).toBeGreaterThan(0);
+        expect(countUntranslated('zh-TW')).toBe(total - done);
     });
 });
 

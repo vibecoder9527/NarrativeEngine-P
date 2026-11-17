@@ -5,6 +5,7 @@ import { get as idbGet } from 'idb-keyval';
 import { decryptSettingsProviders, decryptSettingsPresets } from '../../services/infrastructure/settingsCrypto';
 import { toast } from '../../components/Toast';
 import { api } from '../../services/llm/apiClient';
+import { applySlotThinking } from './slotThinking';
 
 import { API_BASE as API } from '../../lib/apiBase';
 
@@ -12,6 +13,7 @@ import {
     migrateSettings,
     applyTheme,
     applyUIScale,
+    applyBetaUi,
     applyLocale,
     debouncedSaveSettings,
     defaultSettings,
@@ -22,7 +24,7 @@ export {
     DEFAULT_SURPRISE_TYPES, DEFAULT_SURPRISE_TONES, DEFAULT_ENCOUNTER_TYPES, DEFAULT_ENCOUNTER_TONES,
     DEFAULT_WORLD_WHO, DEFAULT_WORLD_WHERE, DEFAULT_WORLD_WHY, DEFAULT_WORLD_WHAT,
     defaultProvider, defaultPreset, defaultSettings,
-    applyTheme, systemTheme, applyUIScale, applyLocale, migrateSettings, debouncedSaveSettings,
+    applyTheme, systemTheme, applyUIScale, applyBetaUi, applyLocale, migrateSettings, debouncedSaveSettings,
 } from './settingsHelpers';
 
 // ── Slice type ─────────────────────────────────────────────────────────
@@ -56,6 +58,7 @@ export type SettingsSlice = {
     getActiveSummarizerEndpoint: () => LLMProvider | undefined;
     getActiveUtilityEndpoint: () => LLMProvider | undefined;
     getActiveAuxiliaryEndpoint: () => LLMProvider | undefined;
+    getActiveVisionEndpoint: () => LLMProvider | undefined;
 
     addProvider: (provider: LLMProvider) => void;
     updateProvider: (id: string, patch: Partial<LLMProvider>) => void;
@@ -92,6 +95,7 @@ export const createSettingsSlice: StateCreator<SettingsSlice & { activeCampaignI
                 } as Partial<SettingsSlice>);
                 applyTheme(migrated.theme ?? 'light');
                 applyUIScale(migrated.uiScale ?? 1.0);
+                applyBetaUi(migrated.betaUi ?? false);
                 applyLocale(migrated.locale ?? 'en');
                 return;
             }
@@ -106,6 +110,7 @@ export const createSettingsSlice: StateCreator<SettingsSlice & { activeCampaignI
                 } as Partial<SettingsSlice>);
                 applyTheme(migrated.theme ?? 'light');
                 applyUIScale(migrated.uiScale ?? 1.0);
+                applyBetaUi(migrated.betaUi ?? false);
                 applyLocale(migrated.locale ?? 'en');
                 debouncedSaveSettings(migrated, null);
                 return;
@@ -131,6 +136,9 @@ export const createSettingsSlice: StateCreator<SettingsSlice & { activeCampaignI
             }
             if (patch.uiScale !== undefined) {
                 applyUIScale(patch.uiScale);
+            }
+            if (patch.betaUi !== undefined) {
+                applyBetaUi(patch.betaUi);
             }
             if (patch.locale) {
                 applyLocale(patch.locale);
@@ -216,7 +224,7 @@ export const createSettingsSlice: StateCreator<SettingsSlice & { activeCampaignI
         const s = get();
         const preset = s.getActivePreset();
         if (!preset) return undefined;
-        return s.settings.providers.find(p => p.id === preset.storyAIProviderId);
+        return applySlotThinking(s.settings.providers.find(p => p.id === preset.storyAIProviderId), preset, 'story');
     },
 
     getActiveImageEndpoint: () => {
@@ -230,21 +238,28 @@ export const createSettingsSlice: StateCreator<SettingsSlice & { activeCampaignI
         const s = get();
         const preset = s.getActivePreset();
         if (!preset || !preset.summarizerAIProviderId) return undefined;
-        return s.settings.providers.find(p => p.id === preset.summarizerAIProviderId);
+        return applySlotThinking(s.settings.providers.find(p => p.id === preset.summarizerAIProviderId), preset, 'summarizer');
     },
 
     getActiveUtilityEndpoint: () => {
         const s = get();
         const preset = s.getActivePreset();
         if (!preset || !preset.utilityAIProviderId) return undefined;
-        return s.settings.providers.find(p => p.id === preset.utilityAIProviderId);
+        return applySlotThinking(s.settings.providers.find(p => p.id === preset.utilityAIProviderId), preset, 'utility');
     },
 
     getActiveAuxiliaryEndpoint: () => {
         const s = get();
         const preset = s.getActivePreset();
         if (!preset || !preset.auxiliaryAIProviderId) return undefined;
-        return s.settings.providers.find(p => p.id === preset.auxiliaryAIProviderId);
+        return applySlotThinking(s.settings.providers.find(p => p.id === preset.auxiliaryAIProviderId), preset, 'auxiliary');
+    },
+
+    getActiveVisionEndpoint: () => {
+        const s = get();
+        const preset = s.getActivePreset();
+        if (!preset || !preset.visionAIProviderId) return undefined;
+        return applySlotThinking(s.settings.providers.find(p => p.id === preset.visionAIProviderId), preset, 'vision');
     },
 
     addProvider: (provider) => {
@@ -290,6 +305,9 @@ export const createSettingsSlice: StateCreator<SettingsSlice & { activeCampaignI
                 }
                 if (updated.imageAIProviderId === id) {
                     updated.imageAIProviderId = '';
+                }
+                if (updated.visionAIProviderId === id) {
+                    updated.visionAIProviderId = '';
                 }
                 return updated;
             });

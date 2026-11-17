@@ -11,7 +11,9 @@ import { migrateLegacyContext } from '../types';
 import type { GameContext, ArchiveChapter, ArchiveIndexEntry, DivergenceRegister, DivergenceEntry, ChatMessage } from '../types';
 import { migrateV1ToV2 } from '../services/campaign-state/divergenceRegister';
 import { migratePCIntoContext } from '../services/character/migratePC';
+import { retireLegacyNpcFields } from '../services/npc/retireLegacyFields';
 import { loadLocationTable } from '../services/tables/locationTable';
+import { loadCombatTable } from '../services/tables/combatTable';
 import { hydrateModTables, saveModTable } from '../services/mods/modTables';
 import { fetchMods } from '../services/mods/modClient';
 import { emitCoreEvent } from '../services/mods/events';
@@ -259,7 +261,7 @@ export function rebuildSceneStamps(
 }
 
 export async function hydrateCampaign(campaignId: string) {
-    const [state, chunks, npcs, locations, archiveIndex, timeline, chapters, entities, divReg, modTables] = await Promise.all([
+    const [state, chunks, npcs, locations, archiveIndex, timeline, chapters, entities, divReg, modTables, combat] = await Promise.all([
         loadCampaignState(campaignId),
         getLoreChunks(campaignId),
         getNPCLedger(campaignId),
@@ -276,6 +278,7 @@ export async function hydrateCampaign(campaignId: string) {
         // mods installed this resolves to {} (empty map), byte-identical to
         // the prior behaviour (the field was absent before; now it is `{}`).
         hydrateModTablesFromServer(campaignId),
+        loadCombatTable(campaignId),
     ]);
     const relationshipMemories = state?.context?.relationshipMemory === true ? await loadRelationshipMemories(campaignId) : { npcToMc: [], npcToNpc: [] };
 
@@ -309,6 +312,9 @@ export async function hydrateCampaign(campaignId: string) {
     const pcMigration = migratePCIntoContext(migratedContext, npcs ?? []);
     let finalContext = pcMigration.context;
     const finalNpcLedger = pcMigration.npcLedger;
+    // The PC shares NPCEntry, so its retired affinity/disposition/goals/drives fold the
+    // same way the ledger's do in getNPCLedger. Persists with the next context save.
+    if (finalContext.playerCharacter) retireLegacyNpcFields(finalContext.playerCharacter);
     if (pcMigration.migrated) {
         console.log('[Hydrator] Migrated legacy isPC row from npcLedger into context.playerCharacter');
         try { await saveNPCLedger(campaignId, finalNpcLedger); } catch (e) {
@@ -383,6 +389,10 @@ export async function hydrateCampaign(campaignId: string) {
         relationshipMemoryFaults: [],
         pinnedExcerpts: state?.pinnedExcerpts ?? [],
         modTables: hydratedModTables,
+        combatSession: combat?.session ?? null,
+        combatProposal: null,
+        abilityProposal: null,
+        abilityEditDraft: null,
     });
 
     // Phase 3.2 / `EVENTS.md` §6.2 — after the single `setState` that makes a

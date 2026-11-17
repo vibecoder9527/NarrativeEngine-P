@@ -3,20 +3,25 @@ import { countTokens } from '../infrastructure/tokenizer';
 import { DEFAULT_RULES } from '../rules/defaultRules';
 import type { TraceCollector } from './traceCollector';
 
-// Thinking-mode detector. Resolves the active preset's storyAI slot via the
-// two-tier `storyAIProviderId` lookup, then the legacy inline `storyAI` field.
-// Returns true when the resolved provider has `thinkingEffort` set to anything
-// other than 'off' (or unset). This replaces the previous brittle regex over
-// model names (`/deepseek-r|qwq|qwen.*think|r1/i`) — every frontier model in
-// 2026 (GPT-5.x, Claude 4.x, Gemini 2.5, DeepSeek-R) supports thinking via a
-// request param, so the user's per-provider `thinkingEffort` dropdown is the
-// single source of truth. Exported so payloadBuilder.ts can gate the per-turn
+// Thinking-mode detector. Resolves the story level in the same order as the
+// role getters (see store/slices/slotThinking.ts): the active preset's Story
+// slot level first, then the story provider's deprecated provider-wide
+// `thinkingEffort`, then the legacy inline `storyAI` field. Returns true when
+// that level is anything other than 'off' (or unset). This replaces the
+// previous brittle regex over model names (`/deepseek-r|qwq|qwen.*think|r1/i`)
+// — every frontier model in 2026 (GPT-5.x, Claude 4.x, Gemini 2.5, DeepSeek-R)
+// supports thinking via a request param, so the Story slot's Thinking picker in
+// the Presets tab is the single source of truth. Reading the stored provider
+// alone would desync from what the request actually sends, because that value
+// no longer has a picker. Exported so payloadBuilder.ts can gate the per-turn
 // CoT invocation line on the same test without re-implementing the resolution.
 export function isThinkingEnabled(settings: AppSettings): boolean {
     const activePreset = settings.presets?.find((p) => p.id === settings.activePresetId);
     const storyProviderId: string | undefined = activePreset?.storyAIProviderId;
     const storyProvider = storyProviderId ? settings.providers?.find((p) => p.id === storyProviderId) : undefined;
-    const effort = storyProvider?.thinkingEffort ?? activePreset?.storyAI?.thinkingEffort;
+    const effort = activePreset?.slotThinking?.story
+        ?? storyProvider?.thinkingEffort
+        ?? activePreset?.storyAI?.thinkingEffort;
     return effort !== undefined && effort !== 'off';
 }
 
@@ -30,6 +35,13 @@ export function isThinkingEnabled(settings: AppSettings): boolean {
 // so the framework works for any provider: DeepSeek emits it in `reasoning_content`,
 // Claude in `thinking` blocks, GPT-5 in `reasoning` tokens, Gemini in `thinking_config`
 // parts, and legacy non-thinking models reason silently before the narrative.
+export const SCENE_STAKES_INSTRUCTION =
+    'On the LAST line of your response, output a scene-stakes tag:\n' +
+    '[[SCENE_STAKES: calm|tense|dangerous]]\n' +
+    'Rubric: calm = no immediate threat; tense = physical OR social/political threat looming;\n' +
+    'dangerous = active harm or imminent deadly/ruinous consequences. This tag is metadata —\n' +
+    'never reference it in your prose.';
+
 const WRITER_COT = `[WRITER REASONING FRAMEWORK]
 Work through these steps in your internal reasoning before writing the narrative. Never show the steps in the narrative output. Always produce the full narrative response after your reasoning ends.
 Step 1 — Deconstruct: break the player's input into discrete intents. Judge each against the rules and MC boundaries. Impossible or implausible demands are narrated as attempts with consequences, not successes.
@@ -94,9 +106,15 @@ export function buildStable(opts: {
     if (context.starterActive && context.starter) stableParts.push(context.starter);
     if (context.continuePromptActive && context.continuePrompt) stableParts.push(context.continuePrompt);
 
-    // Only inject when the active story provider has thinking mode enabled (any
-    // effort level except 'off'). The `thinkingEffort` dropdown on the provider
-    // is the single source of truth — model-name guessing is gone.
+    // The scene-stakes tag (ported from mobile's stable content). The engine strips it and
+    // stores it on the swipe variant (sceneStakesTag.ts); agency reads it. Desktop never asked
+    // for it — 0 tags in ~1,200 archived scenes — so the fallback classifier ran before every
+    // Send. The classifier stays as the fallback for a reply that omits the tag.
+    stableParts.push(SCENE_STAKES_INSTRUCTION);
+
+    // Only inject when the active preset's Story slot has thinking enabled (any
+    // effort level except 'off'). The Story slot's Thinking picker is the single
+    // source of truth — model-name guessing is gone.
     if (isThinkingEnabled(settings)) {
         stableParts.push("IMPORTANT: If you use a 'thinking' or 'reasoning' block (or any internal reasoning), you MUST still provide the full narrative response AFTER it ends. Never end a turn with only reasoning.");
         stableParts.push(WRITER_COT);

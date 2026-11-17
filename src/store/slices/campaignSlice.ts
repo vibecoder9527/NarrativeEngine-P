@@ -1,5 +1,5 @@
 import type { StateCreator } from 'zustand';
-import type { ArchiveChapter, ChatMessage, CondenserState, GameContext, LoreChunk, ArchiveIndexEntry, NPCEntry, NpcSuggestion, SemanticFact, EntityEntry, TimelineEvent, InventoryItem, CharacterProfile, PinnedExcerpt, LocationEntry, LocationSuggestion, RelationshipMemoryFault, RelationshipMemoryRecord } from '../../types';
+import type { ArchiveChapter, ChatMessage, CondenserState, DivergenceRegister, GameContext, LoreChunk, ArchiveIndexEntry, NPCEntry, NpcSuggestion, SemanticFact, EntityEntry, TimelineEvent, InventoryItem, CharacterProfile, PinnedExcerpt, LocationEntry, LocationSuggestion, RelationshipMemoryFault, RelationshipMemoryRecord, GalleryEntry } from '../../types';
 import { DEFAULT_CHARACTER_PROFILE, DEFAULT_INVENTORY, migrateLegacyContext, buildDefaultDiceSystem, normalizeInventoryItem } from '../../types';
 import { emitCoreEvent } from '../../services/mods/events';
 import { normalizeRelations } from '../../services/npc/relationDedupe';
@@ -16,6 +16,7 @@ import { API_BASE as API } from '../../lib/apiBase';
 
 import { createDebouncedSave, createTableSlice } from '../../services/tables/genericAccessor';
 import { locationTableDescriptor } from '../../services/tables/locationTable';
+import { combatTableSave, type CombatSlice } from './combatSlice';
 let autoBackupTimer: ReturnType<typeof setInterval> | null = null;
 
 function preOpBackup(campaignId: string | null, trigger: string) {
@@ -54,21 +55,86 @@ export function getActiveCampaignIdForEvents(): string {
 
 let stateTimer: ReturnType<typeof setTimeout> | null = null;
 
+// ── Established facts (the divergence register) ────────────────────────
+//
+// The register has its own route and file. Its edit actions used to call
+// `debouncedSaveCampaignState`, which writes context, messages, condenser and
+// pins — never the register — so a manual edit to an established fact
+// survived only if a turn committed or the user pressed Exit before closing.
+// Each of those edits also paid for a full campaign-state write.
+//
+// Pending saves are keyed by campaign and capture the register when
+// scheduled, like the lore and NPC saves, so one still lands on the right
+// campaign if the user switches before it fires, and a quick edit in a
+// second campaign cannot overwrite the first campaign's pending save.
+const divergenceSaves = new Map<string, { timer: ReturnType<typeof setTimeout>; register: DivergenceRegister }>();
+
+function putDivergenceRegister(campaignId: string, register: DivergenceRegister): Promise<void> {
+    return fetch(`${API}/campaigns/${campaignId}/divergence`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(register),
+    }).then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    }).catch((e) => {
+        console.error('[DivergenceSave] failed:', e);
+        toast.error('Failed to save established facts');
+    });
+}
+
+/** Debounced save of the established-facts register for the active campaign. */
+export function debouncedSaveDivergenceRegister(register: DivergenceRegister) {
+    const campaignId = _getStateForSave?.().activeCampaignId;
+    if (!campaignId) return;
+    const pending = divergenceSaves.get(campaignId);
+    if (pending) clearTimeout(pending.timer);
+    const timer = setTimeout(() => {
+        divergenceSaves.delete(campaignId);
+        void putDivergenceRegister(campaignId, register);
+    }, 1000);
+    divergenceSaves.set(campaignId, { timer, register });
+}
+
+/** Fire every pending established-facts save now, for whichever campaign it belongs to. */
+function flushDivergenceSaves(): Promise<void>[] {
+    const flushes = [...divergenceSaves.entries()].map(([campaignId, { timer, register }]) => {
+        clearTimeout(timer);
+        return putDivergenceRegister(campaignId, register);
+    });
+    divergenceSaves.clear();
+    return flushes;
+}
+
 export function cancelPendingSaves() {
     if (stateTimer) { clearTimeout(stateTimer); stateTimer = null; }
     if (loreTimer)  { clearTimeout(loreTimer);  loreTimer  = null; }
     if (npcTimer)   { clearTimeout(npcTimer);   npcTimer   = null; }
     locationLedgerSave.cancel();
+    combatTableSave.cancel();
+    for (const { timer } of divergenceSaves.values()) clearTimeout(timer);
+    divergenceSaves.clear();
+}
+
+/**
+ * True while any campaign save is scheduled but has not fired. The window
+ * uses this to warn before closing: the debounce means the last second of
+ * edits exists only in memory.
+ */
+export function hasPendingSaves(): boolean {
+    return stateTimer !== null || loreTimer !== null || npcTimer !== null
+        || divergenceSaves.size > 0 || locationLedgerSave.pending() || combatTableSave.pending();
 }
 
 /** Immediately fires any pending debounced saves so the latest in-memory state is on
  *  disk before a backup is created. Awaiting this guarantees the backup reads current data. */
 export async function flushAllPendingSaves(): Promise<void> {
-    if (!_getStateForSave) return;
-    const { activeCampaignId, context, messages, condenser, loreChunks, npcLedger, pinnedExcerpts } = _getStateForSave();
-    if (!activeCampaignId) return;
+    // Established-facts saves carry their own campaign id, so they flush even
+    // when no campaign is active (for example right after Exit).
+    const saves: Promise<unknown>[] = flushDivergenceSaves();
 
-    const saves: Promise<unknown>[] = [];
+    if (!_getStateForSave) { await Promise.all(saves); return; }
+    const { activeCampaignId, context, messages, condenser, loreChunks, npcLedger, pinnedExcerpts } = _getStateForSave();
+    if (!activeCampaignId) { await Promise.all(saves); return; }
 
     if (stateTimer) {
         clearTimeout(stateTimer);
@@ -107,6 +173,7 @@ export async function flushAllPendingSaves(): Promise<void> {
     }
 
     saves.push(locationLedgerSave.flush());
+    saves.push(combatTableSave.flush());
 
     if (saves.length > 0) await Promise.all(saves);
 }
@@ -346,6 +413,11 @@ export type CampaignSlice = {
 
     context: GameContext;
     updateContext: (patch: Partial<GameContext>) => void;
+    // ── Image Gallery (Vision v2) ──────────────────────────────────────────
+    /** Keep a sent chat attachment's caption so it can be recalled later. */
+    addGalleryUpload: (entry: GalleryEntry) => void;
+    updateGalleryEntry: (id: string, patch: Partial<GalleryEntry>) => void;
+    removeGalleryUpload: (id: string) => void;
     inventoryItems: InventoryItem[];
     setInventoryItems: (items: InventoryItem[]) => void;
     updateInventoryItem: (id: string, patch: Partial<InventoryItem>) => void;
@@ -379,7 +451,7 @@ export type CampaignSlice = {
 
 // ── Combined state needed for cross-slice access ───────────────────────
 
-type CampaignDeps = CampaignSlice & {
+type CampaignDeps = CampaignSlice & Pick<CombatSlice, 'combatSession' | 'combatProposal'> & {
     settings: import('../../types').AppSettings;
     messages: ChatMessage[];
     condenser: CondenserState;
@@ -481,7 +553,10 @@ export const createCampaignSlice: StateCreator<CampaignDeps, [], [], CampaignSli
             emitCoreEvent('campaign.closing', { campaignId: currentId, nextCampaignId: id });
         }
 
-        set({ activeCampaignId: id, relationshipMemoriesNpcToMc: [], relationshipMemoriesNpcToNpc: [], relationshipMemoryFaults: [] } as Partial<CampaignDeps>);
+        set({
+            activeCampaignId: id, relationshipMemoriesNpcToMc: [], relationshipMemoriesNpcToNpc: [], relationshipMemoryFaults: [],
+            ...(id !== currentId ? { combatSession: null, combatProposal: null } : {}),
+        } as Partial<CampaignDeps>);
         const s = get();
         debouncedSaveSettings(s.settings, id);
 
@@ -700,6 +775,39 @@ export const createCampaignSlice: StateCreator<CampaignDeps, [], [], CampaignSli
     updateContext: (patch) =>
         set((s) => {
             const newContext = migrateLegacyContext({ ...s.context, ...patch });
+            debouncedSaveCampaignState();
+            return { context: newContext };
+        }),
+
+    addGalleryUpload: (entry) =>
+        set((s) => {
+            const uploads = s.context.galleryUploads ?? [];
+            // Same image pasted twice is one entry — re-captioning it would just
+            // duplicate a row the player then has to prune by hand.
+            if (uploads.some(e => e.imageUrl === entry.imageUrl)) return {};
+            const newContext = { ...s.context, galleryUploads: [...uploads, entry] };
+            debouncedSaveCampaignState();
+            return { context: newContext };
+        }),
+
+    updateGalleryEntry: (id, patch) =>
+        set((s) => {
+            const uploads = s.context.galleryUploads ?? [];
+            const existing = uploads.find(e => e.id === id);
+            if (!existing) return {};
+            const newContext = {
+                ...s.context,
+                galleryUploads: uploads.map(e => (e.id === id ? { ...e, ...patch } : e)),
+            };
+            debouncedSaveCampaignState();
+            return { context: newContext };
+        }),
+
+    removeGalleryUpload: (id) =>
+        set((s) => {
+            const uploads = s.context.galleryUploads ?? [];
+            if (!uploads.some(e => e.id === id)) return {};
+            const newContext = { ...s.context, galleryUploads: uploads.filter(e => e.id !== id) };
             debouncedSaveCampaignState();
             return { context: newContext };
         }),

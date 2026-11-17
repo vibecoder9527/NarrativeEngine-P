@@ -1,13 +1,13 @@
 import { useState, useMemo } from 'react';
-import { Trash2, Save, ScrollText, X, ChevronUp, ChevronDown, Search } from 'lucide-react';
+import { Trash2, Save, ScrollText, X, ChevronUp, ChevronDown, Search } from '../icons/narrativeIcons';
 import { NPCPortraitSection } from '../npc-ledger/NPCPortraitSection';
-import type { NPCVisualProfile, NPCBehavioralTrigger, DivergenceCategory, HexAxis, PlayerCharacter } from '../../types';
-import { DEFAULT_VISUAL_PROFILE } from '../../types';
+import type { NPCBehavioralTrigger, DivergenceCategory, HexAxis, PlayerCharacter } from '../../types';
 import { useAppStore } from '../../store/useAppStore';
 import { getEntriesForNpc, CATEGORY_LABELS, EMPTY_REGISTER } from '../../services/campaign-state/divergenceRegister';
 import { TRAIT_NAMES, TRAIT_VOCAB } from '../../services/npc/agency/agencyPools';
 import { hexBand, relationBand } from '../../services/npc/agency/agencyBands';
 import { RelationshipMemoryEditor } from './RelationshipMemoryEditor';
+import { inventoryMatchesForKitEntry } from '../../utils/signatureKitMatch';
 
 /**
  * PCEditForm — the player character editor (WO-A rewrite 2 — baseline parity).
@@ -36,6 +36,10 @@ import { RelationshipMemoryEditor } from './RelationshipMemoryEditor';
  * editor has too.
  */
 
+// Local copy of the ledger's tab union -- deliberately not imported from
+// CharacterLedgerModal, which owns the tab state this calls back into.
+type LedgerTab = 'sheet' | 'record' | 'inventory' | 'stats';
+
 type Props = {
     form: Partial<PlayerCharacter>;
     setForm: React.Dispatch<React.SetStateAction<Partial<PlayerCharacter>>>;
@@ -48,25 +52,31 @@ type Props = {
     onGeneratePortrait: () => void;
     onUploadPortrait: (file: File) => void;
     onRemovePortrait: () => void;
+    onNavigateTab?: (tab: LedgerTab) => void;
 };
 
 export function PCEditForm({
     form, setForm, selectedId, isEditing, isGeneratingImage,
     onEdit, onSave, onCancel, onGeneratePortrait, onUploadPortrait, onRemovePortrait,
+    onNavigateTab,
 }: Props) {
+    // Subscribed, not read through `getState()` in the render body: the
+    // Events panel below is built from these two, and an imperative read
+    // registers no dependency, so the list went stale the moment a
+    // divergence entry or a chapter title changed while the form was open.
+    const divergenceRegister = useAppStore(s => s.divergenceRegister ?? EMPTY_REGISTER);
+    const storeChapters = useAppStore(s => s.chapters);
+
     const isPC = !!form.isPC;
     void isPC; // always true for the PC form — kept for parity with NPCEditForm branches
-
-    const handleVisualProfileChange = (field: keyof NPCVisualProfile, value: string) => {
-        setForm(prev => ({
-            ...prev,
-            visualProfile: { ...(prev.visualProfile || DEFAULT_VISUAL_PROFILE), [field]: value }
-        }));
-    };
 
     const [traitSearch, setTraitSearch] = useState('');
     const [relationTargetId, setRelationTargetId] = useState('');
     const npcLedger = useAppStore(s => s.npcLedger);
+    // Display only: the kit and the inventory are separate stores with separate
+    // prompt paths, and nothing here writes across. We read the pack purely to
+    // tell the user which kit entries they are also actually carrying.
+    const inventoryItems = useAppStore(s => s.inventoryItems ?? s.context.inventoryItems ?? []);
     const relationshipMemoriesNpcToMc = useAppStore(s => s.relationshipMemoriesNpcToMc);
     const relationshipMemoryEnabled = useAppStore(s => s.context.relationshipMemory === true);
 
@@ -116,6 +126,16 @@ export function PCEditForm({
     };
 
     const KIT_MAX = 8;
+    // Which equipment entries also exist as inventory rows. Indices into
+    // `signatureKit.equipment`; display only.
+    const carriedKitEntries = useMemo(() => {
+        const carried = new Set<number>();
+        (form.signatureKit?.equipment || []).forEach((entry, i) => {
+            if (inventoryMatchesForKitEntry(entry, inventoryItems).length > 0) carried.add(i);
+        });
+        return carried;
+    }, [form.signatureKit, inventoryItems]);
+
     const emptyKit = { equipment: [] as string[], abilities: [] as string[] };
     const updateKitEntry = (field: 'equipment' | 'abilities', index: number, value: string) => {
         const kit = form.signatureKit ?? emptyKit;
@@ -243,18 +263,6 @@ export function PCEditForm({
                         />
                     </div>
 
-                    <div>
-                        <label className="block text-text-dim text-[10px] uppercase tracking-wider mb-1">Default Disposition</label>
-                        <input
-                            type="text"
-                            value={form.disposition || ''}
-                            onChange={e => setForm({ ...form, disposition: e.target.value })}
-                            disabled={!isEditing}
-                            placeholder="How your character comes across to others..."
-                            className="w-full bg-void border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-surface disabled:border-transparent focus:outline-none focus:border-terminal"
-                        />
-                    </div>
-
                     <div className="bg-void p-4 rounded border border-border">
                         <div className="flex items-center gap-2 text-text-primary font-bold uppercase tracking-widest text-xs mb-4">
                             Character Profile
@@ -300,11 +308,28 @@ export function PCEditForm({
                     <div className="bg-void p-4 rounded border border-border space-y-3">
                         <div className="flex items-center justify-between">
                             <span className="text-text-primary font-bold uppercase tracking-widest text-xs">Signature Kit</span>
-                            <span className="text-[9px] text-text-dim/50 normal-case tracking-normal">Durable gear &amp; powers — stays consistent across scenes</span>
                         </div>
+                        {/* This panel is the one most often mistaken for a second
+                            inventory. State the actual contract: few entries, every
+                            turn, forever -- and point at the pack. */}
+                        <p className="text-[9px] text-text-dim/50 leading-relaxed normal-case tracking-normal">
+                            The handful of things that define this character. Injected into{' '}
+                            <em className="not-italic text-text-dim/70">every</em> turn so the GM never forgets them, which is
+                            why it is capped at {KIT_MAX} each. It is not the pack &mdash; that is{' '}
+                            <button
+                                onClick={() => onNavigateTab?.('inventory')}
+                                disabled={!onNavigateTab}
+                                className="text-ice/80 hover:text-ice underline decoration-dotted underline-offset-2 disabled:no-underline disabled:text-text-dim/50"
+                            >
+                                Inventory
+                            </button>
+                            , and the two do not sync.
+                        </p>
                         <div>
                             <div className="flex items-center justify-between mb-1">
-                                <label className="text-amber-400 text-[10px] uppercase tracking-wider">Equipment</label>
+                                <label className="text-amber-400 text-[10px] uppercase tracking-wider">
+                                    Equipment <span className="text-text-dim/50">{(form.signatureKit?.equipment || []).length}/{KIT_MAX}</span>
+                                </label>
                                 {isEditing && (form.signatureKit?.equipment?.length ?? 0) < KIT_MAX && (
                                     <button onClick={() => addKitEntry('equipment')} className="text-[9px] text-terminal hover:text-terminal/80 uppercase tracking-wider">+ Add</button>
                                 )}
@@ -319,6 +344,25 @@ export function PCEditForm({
                                         placeholder="e.g. Excalibur (holy longsword)"
                                         className="flex-1 bg-surface border border-border rounded px-2 py-1.5 text-[12px] text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-void focus:outline-none focus:border-amber-500"
                                     />
+                                    {item.trim() !== '' && (
+                                        carriedKitEntries.has(i) ? (
+                                            <button
+                                                onClick={() => onNavigateTab?.('inventory')}
+                                                disabled={!onNavigateTab}
+                                                className="text-[8px] px-1 rounded bg-ice/10 border border-ice/40 text-ice/90 shrink-0 hover:border-ice transition-colors disabled:hover:border-ice/40"
+                                                title="Also a row in the Inventory tab. Click to open it."
+                                            >
+                                                CARRIED
+                                            </button>
+                                        ) : (
+                                            <span
+                                                className="text-[8px] px-1 rounded bg-void border border-border/40 text-text-dim/50 shrink-0"
+                                                title="No matching row in the Inventory tab. That is fine - the GM still remembers this every turn - but the pack will not list it."
+                                            >
+                                                NOT IN PACK
+                                            </span>
+                                        )
+                                    )}
                                     {isEditing && <button onClick={() => removeKitEntry('equipment', i)} className="text-danger/60 hover:text-danger p-1 shrink-0"><Trash2 size={11} /></button>}
                                 </div>
                             ))}
@@ -328,7 +372,9 @@ export function PCEditForm({
                         </div>
                         <div>
                             <div className="flex items-center justify-between mb-1">
-                                <label className="text-ice text-[10px] uppercase tracking-wider">Abilities / Powers</label>
+                                <label className="text-ice text-[10px] uppercase tracking-wider">
+                                    Abilities / Powers <span className="text-text-dim/50">{(form.signatureKit?.abilities || []).length}/{KIT_MAX}</span>
+                                </label>
                                 {isEditing && (form.signatureKit?.abilities?.length ?? 0) < KIT_MAX && (
                                     <button onClick={() => addKitEntry('abilities')} className="text-[9px] text-terminal hover:text-terminal/80 uppercase tracking-wider">+ Add</button>
                                 )}
@@ -403,7 +449,7 @@ export function PCEditForm({
                                     className="w-full bg-surface border border-border rounded pl-7 pr-3 py-1.5 text-[12px] text-text-primary placeholder:text-text-dim/50 focus:outline-none focus:border-terminal"
                                 />
                                 {traitSearch && filteredTraitOptions.length > 0 && (
-                                    <div className="absolute z-20 left-0 right-0 mt-1 bg-void border border-border rounded max-h-32 overflow-y-auto shadow-lg">
+                                    <div data-motion="popover" className="absolute z-20 left-0 right-0 mt-1 bg-void border border-border rounded max-h-32 overflow-y-auto shadow-lg">
                                         {filteredTraitOptions
                                             .filter(t => !(form.traits || []).includes(t))
                                             .slice(0, 10)
@@ -745,18 +791,18 @@ export function PCEditForm({
                     </div>
                 </div>
 
-                {/* Right Form Column (Visual Profile) */}
+                {/* Right Form Column (Look & Portrait) */}
                 <div className="space-y-4">
                     <NPCPortraitSection
                         portrait={form.portrait}
                         name={form.name || ''}
-                        visualProfile={form.visualProfile || DEFAULT_VISUAL_PROFILE}
                         isEditing={isEditing}
                         isGeneratingImage={isGeneratingImage}
                         onGeneratePortrait={onGeneratePortrait}
                         onUploadPortrait={onUploadPortrait}
                         onRemovePortrait={onRemovePortrait}
-                        onVisualProfileChange={handleVisualProfileChange}
+                        artStyle={form.artStyle}
+                        onArtStyleChange={(v) => setForm(prev => ({ ...prev, artStyle: v }))}
                         appearance={form.appearance || ''}
                         onAppearanceChange={(v) => setForm(prev => ({ ...prev, appearance: v }))}
                     />
@@ -765,10 +811,10 @@ export function PCEditForm({
 
             {/* Established Events for this PC */}
             {selectedId && (() => {
-                const reg = useAppStore.getState().divergenceRegister ?? EMPTY_REGISTER;
+                const reg = divergenceRegister;
                 const pcEntries = getEntriesForNpc(reg, selectedId);
                 if (pcEntries.length === 0) return null;
-                const chapters = useAppStore.getState().chapters ?? [];
+                const chapters = storeChapters ?? [];
                 const chapterTitleMap = new Map(chapters.map(c => [c.chapterId, c.title]));
                 const CATEGORY_COLORS: Record<DivergenceCategory, string> = {
                     locations: 'text-blue-400',

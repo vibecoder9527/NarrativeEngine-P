@@ -21,6 +21,11 @@ export type ChatMessage = {
     content: string;
     displayContent?: string;
     timestamp: number;
+    /** Vision v1.5 — local asset path of an image the player attached to this
+     *  message (e.g. `/assets/portraits/attachment_123.png`). Renders as a
+     *  thumbnail on the bubble. The model never receives the image itself: the
+     *  caption is already inline in `content`, written there at send time. */
+    attachmentUrl?: string;
     debugPayload?: unknown;
     name?: string;
     tool_calls?: {
@@ -64,6 +69,8 @@ export type ChatMessage = {
     attachments?: SceneImageAttachment[];
     /** WO-3 — computed for the Cognitive Process panel only; never assembled into a payload. */
     relationshipStances?: RelationshipStance[];
+    combatBeat?: { sessionId: string; fromSeq: number; toSeq: number; block?: string; directive?: string; failed?: boolean };
+    combatParley?: { sessionId: string; attemptId: string; part: 'line' | 'reply' };
 };
 
 export type Campaign = {

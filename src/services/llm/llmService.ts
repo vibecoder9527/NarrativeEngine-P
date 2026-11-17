@@ -1,3 +1,5 @@
+import { applyInjections, injectionTrigger, activeInjections, injectionText } from '../payload/promptInjections';
+import { countTokens } from '../infrastructure/tokenizer';
 import type { EndpointConfig, ProviderConfig, SamplingConfig, ThinkingEffort } from '../../types';
 import { uid } from '../../utils/uid';
 import { getQueueForEndpoint } from './llmRequestQueue';
@@ -5,9 +7,9 @@ import { getChatUrl, getModelsUrl, buildChatHeaders, buildChatBody, getApiFormat
 import { recordCacheUsage, type LLMUsage } from './cacheTelemetry';
 import { llmFetch } from './llmFetch';
 import { startUtilityCall } from './utilityCallTracker';
+import { normalizeStoryTimeoutSeconds } from './timeouts';
 
 const STORY_LABEL = 'story-generation';
-const STREAM_IDLE_TIMEOUT_MS = 300_000;
 
 export type OpenAIMessage = {
     role: 'system' | 'user' | 'assistant' | 'tool';
@@ -33,6 +35,7 @@ export async function sendMessage(
     /** Optional: fires with the CUMULATIVE reasoning/thinking text as it streams.
      *  Additive — existing chat callers omit it and behave exactly as before. */
     onReasoning?: (reasoning: string) => void,
+    onRequestBody?: (body: string) => void,
 ) {
     const format = getApiFormat(provider);
     const url = getChatUrl(provider, { stream: true });
@@ -42,7 +45,11 @@ export async function sendMessage(
     const controller = abortController || new AbortController();
     const trackingName = (provider as EndpointConfig).modelName || provider.endpoint;
     const label = trackingLabel ?? STORY_LABEL;
-    const trackerHandle = startUtilityCall(label, trackingName, STREAM_IDLE_TIMEOUT_MS);
+    // Load lazily: settings initialization also imports LLM helpers.
+    const { useAppStore } = await import('../../store/useAppStore');
+    // Snapshot the global preference for this request, including every idle reset.
+    const idleTimeoutMs = normalizeStoryTimeoutSeconds(useAppStore.getState().settings.storyTimeoutSeconds) * 1000;
+    const trackerHandle = startUtilityCall(label, trackingName, idleTimeoutMs);
     let streamTimedOut = false;
     let streamSettled = false;
     trackerHandle.deadlinePromise.then(() => {
@@ -52,7 +59,22 @@ export async function sendMessage(
     });
 
     try {
-        const payload = buildChatBody(provider, messages, { stream: true, tools: tools ?? [], sampling, thinkingEffort });
+        const requestState = useAppStore.getState();
+        const settings = requestState.settings;
+        const trigger = injectionTrigger(trackingLabel);
+        const injections = requestState.activeCampaignId ? requestState.context?.promptInjections : undefined;
+        if (trigger) {
+            const tokens = activeInjections(injections, trigger).reduce((sum, item) => sum + countTokens(injectionText(item)) + 8, 0);
+            if (tokens >= (settings.contextLimit || 8192)) throw new Error('Prompt injections exceed the context budget. Shorten or disable an injection.');
+        }
+        const requestMessages = trigger ? applyInjections(messages, injections, trigger, format) : messages;
+        if (requestMessages !== messages) {
+            const requestTokens = requestMessages.reduce((sum, message) => sum + countTokens(message.content ?? '') + 8, 0);
+            if (requestTokens > (settings.contextLimit || 8192)) {
+                throw new Error('This request plus prompt injections exceeds the context budget. Shorten the injections or start a new turn to refit history.');
+            }
+        }
+        const payload = buildChatBody(provider, requestMessages, { stream: true, tools: tools ?? [], sampling, thinkingEffort });
 
         // Gemini auth: append ?key= to URL
         let fetchUrl = url;
@@ -64,10 +86,15 @@ export async function sendMessage(
         const queue = getQueueForEndpoint(provider.endpoint);
         await queue.acquireSlot('normal');
         try {
+            const body = JSON.stringify(payload);
+            if (!controller.signal.aborted) {
+                onRequestBody?.(body);
+                if (settings.debugMode && !onRequestBody) trackerHandle.recordRequestBody(body);
+            }
             const res = await llmFetch(fetchUrl, {
                 method: 'POST',
                 headers,
-                body: JSON.stringify(payload),
+                body,
                 signal: controller.signal
             });
 
@@ -104,7 +131,7 @@ export async function sendMessage(
 
                 // Rolling idle timeout: each chunk resets the tracker deadline so a slow-but-
                 // streaming reply isn't killed mid-token. EXTEND from the UI pushes it further.
-                trackerHandle.resetDeadline(STREAM_IDLE_TIMEOUT_MS);
+                trackerHandle.resetDeadline(idleTimeoutMs);
 
                 buffer += decoder.decode(value, { stream: true });
                 const lines = buffer.split('\n');
@@ -222,7 +249,11 @@ export async function sendMessage(
                 }
             }
 
-            recordCacheUsage(STORY_LABEL, streamUsage);
+            // `label` is the caller's tracking label (swipe, scene-continue,
+            // ask-GM), falling back to the story label. Recording against the
+            // hardcoded story label booked every one of those as a story call,
+            // so cache hit rates were wrong for four of the five call kinds.
+            recordCacheUsage(label, streamUsage);
 
             streamSettled = true;
             if (tcName) {

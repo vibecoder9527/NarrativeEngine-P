@@ -1,4 +1,6 @@
-﻿import './index.css';
+import { InjectionModifierPanel } from './components/injections/InjectionModifierPanel';
+import './index.css';
+import './styles/beta.css';
 import { useEffect, useState } from 'react';
 import { useAppStore } from './store/useAppStore';
 import { CampaignHub } from './components/CampaignHub';
@@ -10,6 +12,7 @@ import { ChatRightRail } from './components/ChatRightRail';
 import { WindowManager } from './components/WindowManager';
 import { NPCLedgerModal } from './components/NPCLedgerModal';
 import { CharacterLedgerModal } from './components/character/CharacterLedgerModal';
+import { SpellbookDialog } from './components/spellbook/SpellbookDialog';
 import { LocationLedgerModal } from './components/LocationLedgerModal';
 import { BlockViewModal } from './components/block-view/BlockViewModal';
 import { BackupModal } from './components/BackupModal';
@@ -17,20 +20,24 @@ import { LoreCheckModal } from './components/LoreCheckModal';
 import { DivergenceReviewModal } from './components/DivergenceReviewModal';
 import { CreateTroubleModal } from './components/CreateTroubleModal';
 import { RenameNpcModal } from './components/RenameNpcModal';
+import { GalleryModal } from './components/GalleryModal';
 import { PinnedMemoriesPanel } from './components/PinnedMemoriesPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastContainer } from './components/Toast';
 import { IndexingSpeedPrompt } from './components/IndexingSpeedPrompt';
 import { VaultUnlockModal } from './components/VaultUnlockModal';
-// import { MapPanel } from './components/map/MapPanel';
+import { WorldMapTravelBridge } from './components/WorldMapTravelBridge';
 import { hydrateCampaign } from './store/campaignHydrator';
 import { useRulesIndexer } from './hooks/useRulesIndexer';
+import { useFlushSavesOnExit } from './hooks/useFlushSavesOnExit';
 import { loadBackground } from './services/background/backgroundManager';
 import { refreshMods } from './services/mods/modBootstrap';
 
 export default function App() {
+  const injectionModifierOpen = useAppStore(s => s.injectionModifierOpen);
   const activeCampaignId = useAppStore((s) => s.activeCampaignId);
   useRulesIndexer();
+  useFlushSavesOnExit();
   const settingsLoaded = useAppStore((s) => s.settingsLoaded);
   const loadSettings = useAppStore((s) => s.loadSettings);
   const vaultStatus = useAppStore((s) => s.vaultStatus);
@@ -187,17 +194,22 @@ export default function App() {
       <div className="flex flex-1 overflow-hidden">
         <ContextDrawer />
         <ChatArea />
-        <ChatRightRail />
+        <InjectionModifierPanel />
+        <div className={injectionModifierOpen ? 'hidden' : 'contents'}><ChatRightRail /></div>
       </div>
       {/* Phase 4.5 — `window.layer`. Renders null when no mod has opened a
           floating window (MOUNTS.md §2.8), so zero-mod DOM is byte-identical
           to pre-4.5. Sits beside the modals below; pointer-events-none layer
           so the chat underneath stays interactive. */}
       <WindowManager />
-      {/* <MapPanel /> */}
+      {/* WO 6.1 — bridges the World Map mod's `travelRequest` event to the
+          shared `composeDeparture` flow, so a click-to-travel commit produces
+          a byte-identical departure sentence. Side-effect-only; renders null. */}
+      <WorldMapTravelBridge />
       <SettingsModal />
       <NPCLedgerModal />
       <CharacterLedgerModal />
+      <SpellbookDialog />
       <LocationLedgerModal />
       <BlockViewModal />
       <BackupModal />
@@ -209,6 +221,7 @@ export default function App() {
         open={pinnedMemoriesOpen}
         onClose={closePinnedMemories}
       />
+      <GalleryModal />
       <ToastContainer />
       <IndexingSpeedPrompt />
     </ErrorBoundary>

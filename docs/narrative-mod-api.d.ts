@@ -82,7 +82,12 @@ export interface ModelResponse {
 
 export interface ChatMessage {
     id: string;
-    role: 'user' | 'assistant' | 'system';
+    /**
+     * `'tool'` is a tool result the engine recorded mid-turn (a dice roll, a
+     * lore lookup, a scene-notebook update), with the tool's name in `name`.
+     * Only the engine creates these; `ctx.write.addMessage` refuses them.
+     */
+    role: 'user' | 'assistant' | 'system' | 'tool';
     name?: string;
     content: string;
     timestamp?: number;
@@ -303,6 +308,37 @@ export interface LocationSuggestion {
     firstSeen: number;
 }
 
+/** WO 3 / WO 6.2 — a travel mode. The pathfinder accepts foot/cart/mount/boat;
+ *  `horseback` maps to `mount` and `flying` routes as a straight line. */
+export type TravelMode = 'foot' | 'cart' | 'horseback' | 'flying' | 'boat';
+
+/** WO 6.1 §2 — one hop of a multi-hop route. `legs` is terrain-real when the
+ *  route came from the pathfinder. */
+export interface TravelHop {
+    fromId: string;
+    toId: string;
+    transitId: string;
+    legs: number;
+    durationMinutes?: number;
+}
+
+/** WO 3 / WO 6.2 — the active journey. The host owns `leg`, `totalLegs`, and
+ *  when the journey ends; a mod reads `travel.leg` to draw the party on the
+ *  right cell. `null` when no journey is in progress. */
+export interface TravelState {
+    fromId: string;
+    toId: string;
+    transitId: string;
+    mode: TravelMode;
+    /** 1-based: the leg being played this turn. Counts across the whole journey. */
+    leg: number;
+    totalLegs: number;
+    agency: 'free' | 'constrained';
+    /** WO 6.1 §2 — per-hop breakdown for a multi-hop journey. Absent for single-hop. */
+    hops?: TravelHop[];
+    hopIndex?: number;
+}
+
 /** A patch over the host's GameContext. Only `arcDigest` is currently supported. */
 export interface GameContextPatch {
     arcDigest?: string;
@@ -498,6 +534,11 @@ export interface ModLocation {
     readonly currentPlaceId: string | null;
     readonly currentFeature: string | null;
     readonly ledger: readonly LocationEntry[];
+    /** WO 6.2 — the active journey, or null/undefined when settled. Read-only;
+     *  the host owns `leg`/`totalLegs` and when the journey ends. */
+    readonly travel?: TravelState | null;
+    /** WO 6.2 — the in-game day counter. Read-only to the mod. */
+    readonly worldDay?: number;
 }
 
 /** `API.md` §4.3 — only `aiTier` is exposed. */
@@ -536,7 +577,12 @@ export interface ModWrites {
     archiveNPC(id: string, turn: number, reason: string): void;
     restoreNPC(id: string): void;
     addNpcSuggestions(names: string[], context?: string): void;
-    addMessage(msg: ChatMessage): void;
+    /**
+     * Add a user, assistant or system message. A `'tool'` role is refused:
+     * the engine pairs every tool result with the call it answers, and one
+     * without its call would show in the chat but never reach the model.
+     */
+    addMessage(msg: ChatMessage & { role: 'user' | 'assistant' | 'system' }): void;
     updatePlayerCharacter(patch: Partial<PlayerCharacter>): void;
     /** Whole-replacement — pair with `data.characterSheet`. */
     setCharacterSheet(profile: CharacterProfile): void;

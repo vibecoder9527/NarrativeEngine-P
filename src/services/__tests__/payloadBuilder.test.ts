@@ -1,6 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 import { buildPayload } from '../payload/payloadBuilder';
+import { countTokens } from '../infrastructure/tokenizer';
 import { DEFAULT_RULES } from '../rules/defaultRules';
 import type {
     GameContext,
@@ -48,7 +50,7 @@ const baseContext = (): GameContext => ({
     notebook: [],
     notebookActive: true,
     worldEventConfig: { initialDC: 498, dcReduction: 2, who: [], where: [], why: [], what: [] },
-} as GameContext);
+} as unknown as GameContext);
 
 const baseSettings = (): AppSettings => ({
     debugMode: true,
@@ -62,7 +64,7 @@ describe('buildPayload — default rules fallback', () => {
         const result = buildPayload({ settings: baseSettings(), context: ctx, history: [], userMessage: 'I look around' });
         const firstSystem = result.messages.find(m => m.role === 'system');
         expect(firstSystem).toBeDefined();
-        expect(firstSystem!.content).toContain('ROLE: Dynamic-Realism GM.');
+        expect(firstSystem!.content).toContain('ROLE: GM of a believable world');
     });
 
     it('uses user-provided rulesRaw instead of DEFAULT_RULES', () => {
@@ -76,13 +78,18 @@ describe('buildPayload — default rules fallback', () => {
     });
 
     it('DEFAULT_RULES contains all expected sections', () => {
-        expect(DEFAULT_RULES).toContain('### Output Format');
-        expect(DEFAULT_RULES).toContain('### NPC Engine');
-        expect(DEFAULT_RULES).toContain('### Name Generation');
-        expect(DEFAULT_RULES).toContain('### Lore Handling');
-        expect(DEFAULT_RULES).toContain('### Action Resolution');
-        expect(DEFAULT_RULES).toContain('### Event Protocol');
-        expect(DEFAULT_RULES).toContain('### World Pressures');
+        expect(DEFAULT_RULES).toContain('### Kernel Directives');
+        expect(DEFAULT_RULES).toContain('### Engine Tags');
+        expect(DEFAULT_RULES).toContain('### NPC Minds');
+        expect(DEFAULT_RULES).toContain('### Location Header');
+        expect(DEFAULT_RULES).toContain('### Naming Rules');
+        expect(DEFAULT_RULES).toContain('### Canon Bounds');
+        expect(DEFAULT_RULES).toContain('### Scene Craft');
+    });
+
+    it('DEFAULT_RULES matches the shipped v5 ruleset file', () => {
+        const shipped = readFileSync('Example_Setup/Ruleset/AI_GM_OS_v5.0 - Immersive Mode.md', 'utf8');
+        expect(DEFAULT_RULES).toBe(shipped.replace(/\r\n/g, '\n').trimEnd());
     });
 });
 
@@ -107,7 +114,6 @@ function makeLoreChunk(overrides: Partial<LoreChunk> & { category: LoreChunk['ca
         alwaysInclude: false,
         triggerKeywords: [],
         scanDepth: 3,
-        category: overrides.category,
         linkedEntities: [],
         priority: 1,
         ...overrides,
@@ -122,13 +128,10 @@ function makeNPC(overrides: Partial<NPCEntry>): NPCEntry {
         appearance: '',
         faction: '',
         storyRelevance: '',
-        disposition: 'neutral',
         status: 'alive',
-        goals: '',
         voice: '',
         personality: '',
         exampleOutput: '',
-        affinity: 0,
         archived: false,
         ...overrides,
     };
@@ -195,7 +198,14 @@ describe('buildPayload — scenario 1: minimal', () => {
         expect(result.messages.length).toBeGreaterThanOrEqual(2);
         expect(result.messages[0].role).toBe('system');
         // rules text is in the first system message
-        expect(result.messages[0].content).toContain('ROLE: Dynamic-Realism GM.');
+        expect(result.messages[0].content).toContain('ROLE: GM of a believable world');
+    });
+
+    // Ported from mobile: desktop never asked for the tag (0 in ~1,200 scenes), so the
+    // fallback classifier ran before every Send.
+    it('the stable system message asks the GM for the scene-stakes tag', () => {
+        const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: 'Hello world' });
+        expect(result.messages[0].content).toContain('[[SCENE_STAKES: calm|tense|dangerous]]');
     });
 
     it('the final user message contains the GM REMINDER literal', () => {
@@ -295,6 +305,24 @@ describe('buildPayload — scenario 2: full world context', () => {
         expect(allContent).toContain('[ARCHIVE RECALL');
     });
 
+    it('lists scenes recalled in brief after the verbatim ones, with who witnessed them', () => {
+        const recall = [
+            { sceneId: '010', content: 'Grey and Rin fight bandits at the ford; Rin is wounded.', tokens: 20, form: 'short' as const },
+            { sceneId: '020', content: 'FULL SCENE TEXT', tokens: 5, form: 'full' as const },
+        ];
+        const archiveIndex = [
+            { sceneId: '010', timestamp: 1, keywords: [], npcsMentioned: [], witnesses: ['Rin Holmes'], userSnippet: '' },
+            { sceneId: '020', timestamp: 2, keywords: [], npcsMentioned: [], witnesses: [], userSnippet: '' },
+        ];
+        const npcLedger = [{ id: 'npc-rin', name: 'Rin Holmes' }] as unknown as Parameters<typeof buildPayload>[0]['npcLedger'];
+        const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: userMsg, condensedUpToIndex: undefined, relevantLore: undefined, npcLedger, archiveRecall: recall, archiveIndex });
+        const allContent = result.messages.map(m => m.content as string).join('\n');
+
+        const block = allContent.slice(allContent.indexOf('[ARCHIVE RECALL'), allContent.indexOf('[END ARCHIVE RECALL]'));
+        expect(block.indexOf('FULL SCENE TEXT')).toBeLessThan(block.indexOf('[OTHER RELEVANT PAST SCENES — IN BRIEF]'));
+        expect(block).toContain('- Grey and Rin fight bandits at the ford; Rin is wounded. (witnessed by Rin Holmes)');
+    });
+
     it('active NPC context marker appears when matching NPCs are in ledger', () => {
         const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: userMsg, condensedUpToIndex: undefined, relevantLore: undefined, npcLedger: npcs });
         const allContent = result.messages
@@ -334,7 +362,7 @@ describe('buildPayload — scenario 3: NPC tiered directive', () => {
     const highNpc = makeNPC({
         id: 'npc_high',
         name: 'Zorath',
-        drives: { coreWant: 'conquer the realm', sessionWant: 'recruit allies', sceneWant: 'intimidate the player' },
+        wants: { short: ['intimidate the player'], medium: ['recruit allies'], long: 'conquer the realm' },
         behavioralTriggers: [{ keyword: 'sword', shift: 'becomes aggressive' }],
         hardBoundaries: ['never retreat', 'no mercy'],
         softBoundaries: ['avoids fire'],
@@ -355,13 +383,13 @@ describe('buildPayload — scenario 3: NPC tiered directive', () => {
         expect(npcTrace!.reason).toContain('tiered');
     });
 
-    it('NPC with drives surfaces a WANTS line (legacy drives fallback) in output', () => {
+    it('NPC with wants surfaces a GOAL line in output', () => {
         const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: userMsg, condensedUpToIndex: undefined, relevantLore: undefined, npcLedger: [highNpc, lowNpc] });
         const allContent = result.messages
             .map(m => m.content as string)
             .join('\n');
-        // highNpc has drives (not wants) → buildExtendedDirective emits WANTS:.
-        expect(allContent).toContain('WANTS:');
+        // highNpc has wants.long → buildExtendedDirective emits GOAL:.
+        expect(allContent).toContain('GOAL: conquer the realm');
     });
 
     it('NPC triggers surface as ON "keyword": in output', () => {
@@ -380,69 +408,74 @@ describe('buildPayload — scenario 3: NPC tiered directive', () => {
         expect(allContent).toContain('WON\'T:');
     });
 
-    it('NPC without drives does not emit a WANTS line', () => {
+    it('NPC without wants does not emit a GOAL line', () => {
         const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: userMsg, condensedUpToIndex: undefined, relevantLore: undefined, npcLedger: [highNpc, lowNpc] });
         const allContent = result.messages
             .map(m => m.content as string)
             .join('\n');
-        // lowNpc (Tara) has no drives and no wants — no WANTS line for her.
-        // Only highNpc's WANTS line should be present.
-        const wantsCount = (allContent.match(/WANTS:/g) ?? []).length;
+        // lowNpc (Tara) has no wants — no GOAL line for her.
+        // Only highNpc's GOAL line should be present.
+        const wantsCount = (allContent.match(/GOAL:/g) ?? []).length;
         expect(wantsCount).toBe(1);
     });
 });
 
-// ── Scenario 4: Perceptual archive filter ─────────────────────────────────────
-describe('buildPayload — scenario 4: perceptual archive filter', () => {
-    const activeNpc = makeNPC({ id: 'active_npc', name: 'Oswin', archived: false });
+// ── Scenario 4: Archive recall witness labels ─────────────────────────────────
+// Witness lists are stored as names. Recall used to drop scenes by comparing them
+// against NPC ids, which matched nothing and emptied recall; now every scene is
+// kept and labeled with the ledger names of its witnesses.
+describe('buildPayload — scenario 4: archive recall witness labels', () => {
+    const activeNpc = makeNPC({ id: 'active_npc', name: 'Oswin Hale', archived: false });
     const archivedNpc = makeNPC({ id: 'archived_npc', name: 'OldGhost', archived: true });
 
-    const witnessedScene = makeArchiveScene('001', 'Oswin saw the dragon fly over the tower.');
-    const unwitnessedScene = makeArchiveScene('002', 'A secret meeting no NPC witnessed.');
+    const oswinScene = makeArchiveScene('001', 'Oswin saw the dragon fly over the tower.');
+    const ghostScene = makeArchiveScene('002', 'A secret meeting only OldGhost attended.');
+    const strangerScene = makeArchiveScene('003', 'A stranger nobody knows watched the docks.');
 
     const archiveIndex: ArchiveIndexEntry[] = [
-        makeArchiveIndexEntry('001', ['active_npc']),   // witnessed by active NPC
-        makeArchiveIndexEntry('002', ['archived_npc']), // only witnessed by archived NPC
+        makeArchiveIndexEntry('001', ['Oswin']),            // short name for "Oswin Hale"
+        makeArchiveIndexEntry('002', ['OldGhost']),         // only an archived NPC
+        makeArchiveIndexEntry('003', ['Unknown Stranger']), // not in the ledger
     ];
 
-    it('trace shows perceptual filter removed unwitnessed scenes', () => {
-        const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: 'What do you recall?', condensedUpToIndex: undefined, relevantLore: undefined, npcLedger: [activeNpc, archivedNpc], archiveRecall: [witnessedScene, unwitnessedScene], recommendedNPCNames: undefined, semanticFactText: undefined, archiveIndex: archiveIndex });
-        const filterTrace = (result.trace ?? []).find(
-            t => t.source === 'Archive Recall' && t.included === false && t.reason.includes('Perceptual filter removed')
-        );
-        expect(filterTrace).toBeDefined();
-    });
-
-    it('unwitnessed scene content is absent from assembled messages', () => {
-        const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: 'What do you recall?', condensedUpToIndex: undefined, relevantLore: undefined, npcLedger: [activeNpc, archivedNpc], archiveRecall: [witnessedScene, unwitnessedScene], recommendedNPCNames: undefined, semanticFactText: undefined, archiveIndex: archiveIndex });
-        const allContent = result.messages
+    function recallContent(): string {
+        const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: 'What do you recall?', condensedUpToIndex: undefined, relevantLore: undefined, npcLedger: [activeNpc, archivedNpc], archiveRecall: [oswinScene, ghostScene, strangerScene], recommendedNPCNames: undefined, semanticFactText: undefined, archiveIndex: archiveIndex });
+        return result.messages
             .map(m => (typeof m.content === 'string' ? m.content : ''))
             .join('\n');
-        expect(allContent).not.toContain('A secret meeting no NPC witnessed.');
-    });
+    }
 
-    it('witnessed scene content IS present in assembled messages', () => {
-        const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: 'What do you recall?', condensedUpToIndex: undefined, relevantLore: undefined, npcLedger: [activeNpc, archivedNpc], archiveRecall: [witnessedScene, unwitnessedScene], recommendedNPCNames: undefined, semanticFactText: undefined, archiveIndex: archiveIndex });
-        const allContent = result.messages
-            .map(m => (typeof m.content === 'string' ? m.content : ''))
-            .join('\n');
+    it('keeps every recalled scene, whoever witnessed it', () => {
+        const allContent = recallContent();
         expect(allContent).toContain('Oswin saw the dragon fly over the tower.');
+        expect(allContent).toContain('A secret meeting only OldGhost attended.');
+        expect(allContent).toContain('A stranger nobody knows watched the docks.');
     });
 
-    it('scene with NO witnesses (broadcast) is always included', () => {
-        const broadcastScene = makeArchiveScene('003', 'The whole world heard the announcement.');
-        const broadcastIdx = makeArchiveIndexEntry('003', []); // empty witnesses = broadcast
+    it('labels each scene with the ledger names of its witnesses', () => {
+        const allContent = recallContent();
+        expect(allContent).toContain('[PAST SCENE — witnessed by Oswin Hale]\nOswin saw the dragon fly over the tower.');
+        expect(allContent).toContain('[PAST SCENE — witnessed by OldGhost]\nA secret meeting only OldGhost attended.');
+    });
+
+    it('a scene whose witnesses match no NPC gets a plain header', () => {
+        expect(recallContent()).toContain('[PAST SCENE]\nA stranger nobody knows watched the docks.');
+    });
+
+    it('scene with NO witnesses (broadcast) is included with a plain header', () => {
+        const broadcastScene = makeArchiveScene('004', 'The whole world heard the announcement.');
+        const broadcastIdx = makeArchiveIndexEntry('004', []); // empty witnesses = broadcast
         const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: 'What happened?', condensedUpToIndex: undefined, relevantLore: undefined, npcLedger: [activeNpc], archiveRecall: [broadcastScene], recommendedNPCNames: undefined, semanticFactText: undefined, archiveIndex: [broadcastIdx] });
         const allContent = result.messages
             .map(m => (typeof m.content === 'string' ? m.content : ''))
             .join('\n');
-        expect(allContent).toContain('The whole world heard the announcement.');
+        expect(allContent).toContain('[PAST SCENE]\nThe whole world heard the announcement.');
     });
 });
 
 // ── Scenario 5: World-budget trim ─────────────────────────────────────────────
 describe('buildPayload — scenario 5: world-budget trim', () => {
-    it('trace has included:false entry with reason containing "Exceeds World budget" when budget is tiny', () => {
+    it('trims or omits world blocks over the allowance when the budget is tiny (never sends them whole)', () => {
         const smallSettings = {
             ...baseSettings(),
             contextLimit: 500,
@@ -470,10 +503,12 @@ describe('buildPayload — scenario 5: world-budget trim', () => {
 
         const result = buildPayload({ settings: smallSettings, context: baseContext(), history: [], userMessage: 'Hello', condensedUpToIndex: undefined, relevantLore: bigLore, npcLedger: undefined, archiveRecall: archive });
 
-        const droppedTrace = (result.trace ?? []).find(
-            t => !t.included && typeof t.reason === 'string' && t.reason.includes('Exceeds World budget')
-        );
-        expect(droppedTrace).toBeDefined();
+        const world = (result.trace ?? []).filter(t => t.classification === 'world_context' && t.position === 'system_dynamic');
+        const cut = world.filter(t => typeof t.reason === 'string' && (t.reason.includes('trimmed from') || t.reason.startsWith('Omitted:')));
+        expect(cut.length).toBeGreaterThan(0);
+        // What was sent fits the world allowance at this limit.
+        const sent = world.filter(t => t.included).reduce((sum, t) => sum + t.tokens, 0);
+        expect(sent).toBeLessThan(500);
     });
 });
 
@@ -948,7 +983,7 @@ describe('buildPayload — cache_control: ephemeral markers', () => {
     it('stable content system message has cache_control: ephemeral', () => {
         const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: 'Hello world' });
         const stableMsg = result.messages.find(
-            m => m.role === 'system' && typeof m.content === 'string' && m.content.includes('ROLE: Dynamic-Realism GM.')
+            m => m.role === 'system' && typeof m.content === 'string' && m.content.includes('ROLE: GM of a believable world')
         );
         expect(stableMsg).toBeDefined();
         expect((stableMsg as any).cache_control).toEqual({ type: 'ephemeral' });
@@ -1189,7 +1224,7 @@ describe('buildPayload — volatile notebook budget', () => {
 
 // ── Scenario 13: divergence reserved in world budget (regression) ───────────────
 describe('buildPayload — divergence reserved in world budget', () => {
-    it('drops more world blocks when divergence consumes part of the world budget', () => {
+    it('caps public facts at the shared pool and leaves less for lore when facts are large', () => {
         const smallSettings = { ...baseSettings(), contextLimit: 700 } as unknown as AppSettings;
         const lore: LoreChunk[] = [
             makeLoreChunk({ id: 'lc1', category: 'faction', header: 'Faction One', content: 'A'.repeat(300), tokens: 60 }),
@@ -1202,20 +1237,18 @@ describe('buildPayload — divergence reserved in world budget', () => {
         const withDiv = buildPayload({ settings: smallSettings, context: baseContext(), history: [], userMessage: 'Hello', condensedUpToIndex: undefined, relevantLore: lore, npcLedger: undefined, archiveRecall: undefined, recommendedNPCNames: undefined, semanticFactText: undefined, archiveIndex: undefined, timelineEvents: undefined, inventoryCategories: undefined, profileFields: undefined, deepContextSummary: undefined, divergenceRegister: bigDiv });
         const withoutDiv = buildPayload({ settings: smallSettings, context: baseContext(), history: [], userMessage: 'Hello', condensedUpToIndex: undefined, relevantLore: lore });
 
-        const droppedWith = (withDiv.trace ?? []).filter(
-            t => !t.included && typeof t.reason === 'string' && t.reason.includes('World budget')
-        ).length;
-        const droppedWithout = (withoutDiv.trace ?? []).filter(
-            t => !t.included && typeof t.reason === 'string' && t.reason.includes('World budget')
-        ).length;
+        const loreSent = (r: typeof withDiv) => (r.trace ?? [])
+            .filter(t => t.source === 'RAG Lore' && t.included)
+            .reduce((sum, t) => sum + t.tokens, 0);
 
-        // Reserving divergence tokens means at least as many world blocks are dropped as without it.
-        expect(droppedWith).toBeGreaterThanOrEqual(droppedWithout);
-        // And the drop reason now mentions the divergence reserve.
-        const reserveTrace = (withDiv.trace ?? []).find(
-            t => !t.included && typeof t.reason === 'string' && t.reason.includes('divergence reserve')
-        );
-        expect(reserveTrace).toBeDefined();
+        // Facts are charged first, so lore gets no more room than without them.
+        expect(loreSent(withDiv)).toBeLessThanOrEqual(loreSent(withoutDiv));
+        // The facts themselves no longer bypass the budget: they are cut to fit (or omitted).
+        const facts = (withDiv.trace ?? []).find(t => t.source === 'Established Facts');
+        expect(facts).toBeDefined();
+        expect(String(facts!.reason)).toMatch(/trimmed from|Omitted/);
+        const factsMsg = withDiv.messages.find(m => typeof m.content === 'string' && m.content.startsWith('[ESTABLISHED FACTS]'));
+        if (factsMsg) expect(countTokens(factsMsg.content as string)).toBeLessThan(countTokens('The capital fell. '.repeat(80)));
     });
 });
 
@@ -1440,3 +1473,42 @@ describe('buildPayload — Director Brief (WO-04)', () => {
 // block through its generation interceptor; the in-tree payload path no
 // longer renders enemy content. The mod's own test suite will cover the
 // active-encounter and compendium-lookup behaviours post-8.5.
+
+
+describe('map scene reaches the ordinary story payload', () => {
+    it.each([false, true])('appends current map facts with debugMode=%s', debugMode => {
+        const context = { ...baseContext(), currentPlaceId: 'road-stop', worldDay: 8, travel: null,
+            mapEncounter: { key: '8:4:5', placeId: 'road-stop', worldDay: 8, leg: null, weather: 'clear', biome: 'forest',
+                quiet: false, status: 'available' as const, scene: 'A worn trail beneath the canopy.', note: 'Bought rope yesterday.',
+                events: [{ id: 'merchant', source: 'road', title: 'Merchant', text: 'Sella waits beside her pack.',
+                    actor: { id: 'map-person-1', name: 'Sella Reed', role: 'merchant', motive: 'trade supplies' } }] },
+            mapDiscoveries: { placeId: 'road-stop', worldDay: 8, leg: null,
+                sites: [{ id: 'shrine', name: 'Quiet Bell', type: 'shrine', description: 'An old bell.', distance: 1 }] } };
+        const history = [makeMsg('assistant', 'You have been travelling with Maren.')];
+        const userMessage = 'I ask what she has for sale.';
+        const result = buildPayload({ settings: { ...baseSettings(), debugMode }, context, history, userMessage });
+        const outgoing = result.messages.at(-1)!.content;
+        expect(outgoing).toContain('[CHECKPOINT SITUATION]');
+        expect(outgoing).toContain('Sella Reed'); expect(outgoing).toContain('Bought rope yesterday.');
+        expect(outgoing).toContain('Nearby, not yet reached: Quiet Bell'); expect(outgoing).toContain(userMessage);
+        expect(result.messages.some(message => String(message.content).includes('travelling with Maren'))).toBe(true);
+        expect(history[0].content).toBe('You have been travelling with Maren.');
+        if (debugMode) expect(result.trace).toEqual(expect.arrayContaining([expect.objectContaining({ source: 'Checkpoint encounter', included: true })]));
+        else { expect(result.trace).toBeUndefined(); expect(result.debugSections).toBeUndefined(); }
+    });
+});
+
+
+it('includes the selected world setting in the hidden story append and suppresses a previous-setting encounter', () => {
+    const context = { ...baseContext(), currentPlaceId: 'stop', worldDay: 9, travel: null,
+        mapWorldSetting: { id: 'cyberpunk', label: 'Cyberpunk', guidance: 'Do not introduce magic or fantasy creatures.' },
+        mapEncounter: { key: '9:1:1', placeId: 'stop', worldDay: 9, leg: null, biome: 'forest', weather: 'clear',
+            worldProfile: 'fantasy', quiet: false, status: 'available' as const,
+            events: [{ id: 'old', source: 'test', title: 'Old fantasy scene', text: 'A magical unicorn arrives.' }] } };
+    const result = buildPayload({ settings: baseSettings(), context, history: [], userMessage: 'I look around.' });
+    const outgoing = result.messages.at(-1)!.content;
+    expect(outgoing).toContain('[MAP WORLD SETTING]');
+    expect(outgoing).toContain('Cyberpunk'); expect(outgoing).toContain('Do not introduce magic');
+    expect(outgoing).not.toContain('A magical unicorn arrives.');
+    expect(result.trace).toEqual(expect.arrayContaining([expect.objectContaining({ source: 'Map world setting', included: true })]));
+});

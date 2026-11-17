@@ -1,12 +1,15 @@
+import { InjectionQuickControls } from './injections/InjectionQuickControls';
+import { normalizeInjections } from '../services/payload/promptInjections';
 import { useMemo, useState, useSyncExternalStore } from 'react';
 import {
     Archive, BookOpen, Brain, ChevronDown, ChevronRight, Database, FileText,
-    MapPin, Pin, ScrollText, Sparkles, UserCircle, Users, Workflow,
-} from 'lucide-react';
+    Image as ImageIcon, MapPin, Pin, ScrollText, SlidersHorizontal, Sparkles, UserCircle, Users, Workflow,
+} from './icons/narrativeIcons';
 import { useAppStore } from '../store/useAppStore';
 import type { ContextScreenId } from '../store/slices/uiSlice';
 import { RulesTab } from './context-drawer/RulesTab';
 import { LoreTab } from './context-drawer/LoreTab';
+import { GlossaryTab } from './context-drawer/GlossaryTab';
 import { EnginesTab } from './context-drawer/EnginesTab';
 import { ChapterTab } from './context-drawer/ChapterTab';
 import { MemoryTab } from './context-drawer/MemoryTab';
@@ -16,9 +19,10 @@ import {
     type RegisteredChromeEntry,
 } from '../services/mods/mounts/mountRegistry';
 import { resolveModText } from '../services/mods/mounts/chromeRenderers';
+import { buildGallery } from '../services/gallery/galleryIndex';
 import { useTranslation } from '../i18n/useTranslation';
 
-type GroupId = 'story' | 'world' | 'play' | 'mods';
+type GroupId = 'story' | 'world' | 'play' | 'gallery' | 'injections' | 'mods';
 type NavIcon = typeof ScrollText;
 
 interface NavLeaf {
@@ -38,12 +42,15 @@ const CONTEXT_LEAVES: Record<ContextScreenId, Omit<NavLeaf, 'onSelect'>> = {
     eng: { id: 'eng', label: 'Engine Tuning', icon: Sparkles },
     chpt: { id: 'chpt', label: 'Chapters', icon: BookOpen },
     mem: { id: 'mem', label: 'Memory', icon: Brain },
+    glossary: { id: 'glossary', label: 'Glossary', icon: BookOpen },
 };
 
 const GROUPS: Array<{ id: GroupId; label: string; icon: NavIcon }> = [
     { id: 'story', label: 'Story', icon: FileText },
     { id: 'world', label: 'World', icon: Database },
     { id: 'play', label: 'Play', icon: Sparkles },
+    { id: 'gallery', label: 'Gallery', icon: ImageIcon },
+    { id: 'injections', label: 'Injection Modifier', icon: SlidersHorizontal },
     { id: 'mods', label: 'Mods', icon: Workflow },
 ];
 
@@ -83,11 +90,25 @@ export function ContextNavigationDrawer() {
     const chaptersCount = useAppStore((s) => s.chapters.length);
     const npcCount = useAppStore((s) => s.npcLedger.length);
     const placesCount = useAppStore((s) => s.locationLedger.length);
+    const glossaryCount = useAppStore((s) => s.context.glossary?.length ?? 0);
+    const campaignId = useAppStore((s) => s.activeCampaignId);
+    const glossaryDraftName = useAppStore((s) => s.glossaryDraftName);
     const pinnedCount = useAppStore((s) => s.pinnedExcerpts.length);
+    const galleryMessages = useAppStore((s) => s.messages);
+    const galleryUploads = useAppStore((s) => s.context.galleryUploads);
+    const generatedCount = useMemo(
+        () => buildGallery(galleryMessages, galleryUploads, 'generated').length,
+        [galleryMessages, galleryUploads],
+    );
+    const uploadedCount = useMemo(
+        () => buildGallery(galleryMessages, galleryUploads, 'uploaded').length,
+        [galleryMessages, galleryUploads],
+    );
+    const injectionCount = useAppStore(s => normalizeInjections(s.context.promptInjections).filter(item => item.enabled && item.content.trim() && item.triggers.length).length);
     const headerEntries = useHeaderEntries();
     const { t } = useTranslation();
     const [expanded, setExpanded] = useState<Record<GroupId, boolean>>({
-        story: true, world: true, play: true, mods: false,
+        story: true, world: true, play: true, gallery: false, injections: true, mods: false,
     });
 
     const modEntries = useMemo(
@@ -105,14 +126,22 @@ export function ContextNavigationDrawer() {
         ],
         world: [
             { id: 'npcs', label: 'NPCs', icon: Users, badge: npcCount, onSelect: () => useAppStore.getState().toggleNPCLedger() },
-            { id: 'places', label: 'Places', icon: MapPin, badge: placesCount, onSelect: () => useAppStore.getState().toggleLocationLedger() },
+            { id: 'places', label: 'Locations', icon: MapPin, badge: placesCount, onSelect: () => useAppStore.getState().toggleLocationLedger() },
             { ...CONTEXT_LEAVES.world, onSelect: () => openContextScreen('world') },
+            { ...CONTEXT_LEAVES.glossary, badge: glossaryCount, onSelect: () => useAppStore.getState().openGlossary() },
         ],
         play: [
             { id: 'character', label: 'Character', icon: UserCircle, onSelect: () => useAppStore.getState().togglePCPanel() },
             { id: 'pinned', label: 'Pinned', icon: Pin, badge: pinnedCount, onSelect: () => useAppStore.getState().togglePinnedMemories() },
             { ...CONTEXT_LEAVES.eng, onSelect: () => openContextScreen('eng') },
         ],
+        // Image Gallery: two sources, two leaves. Counts are live — scene images
+        // are derived from message attachments, not stored (galleryIndex.ts).
+        gallery: [
+            { id: 'gallery-generated', label: 'AI Generated', icon: Sparkles, badge: generatedCount, onSelect: () => useAppStore.getState().openGallery('generated') },
+            { id: 'gallery-uploaded', label: 'Uploaded', icon: ImageIcon, badge: uploadedCount, onSelect: () => useAppStore.getState().openGallery('uploaded') },
+        ],
+        injections: [],
         mods: modEntries.map((entry) => ({
             id: entry.qualifiedId,
             label: resolveModText(entry.mod!.id, entry.entry.label, modT) ?? entry.mod!.name,
@@ -125,7 +154,9 @@ export function ContextNavigationDrawer() {
     // screen. RulesTab hosts the [Write | Retrieval] segmented control and
     // embeds RulesManagerTab for the Retrieval mode, so there is one
     // destination instead of two. `RulesTab` takes no `onOpenManager` prop.
-    const screenContent = contextScreen === 'sys'
+    const screenContent = contextScreen === 'glossary'
+        ? <GlossaryTab key={`${campaignId}:${glossaryDraftName}`} initialName={glossaryDraftName} />
+        : contextScreen === 'sys'
         ? <RulesTab />
         : contextScreen === 'world'
             ? <LoreTab />
@@ -141,7 +172,7 @@ export function ContextNavigationDrawer() {
     return (
         <>
             {drawerOpen && (
-                <aside className="w-72 max-w-[85vw] bg-surface border-r border-border flex flex-col overflow-hidden shrink-0">
+                <aside data-ui="drawer" className="w-72 max-w-[85vw] bg-surface border-r border-border flex flex-col overflow-hidden shrink-0">
                     <div className="px-4 py-3 border-b border-border flex items-center justify-between shrink-0">
                         <h2 className="text-[11px] text-terminal uppercase tracking-[0.25em] font-bold">◆ CONTEXT</h2>
                         <button type="button" onClick={toggleDrawer} className="text-text-dim hover:text-terminal text-xs uppercase tracking-wider" title={t('header.drawer.close')} aria-label={t('header.drawer.close')}>×</button>
@@ -150,7 +181,7 @@ export function ContextNavigationDrawer() {
                         {GROUPS.map((group) => {
                             const GroupIcon = group.icon;
                             const isExpanded = expanded[group.id];
-                            const groupBadge = group.id === 'mods' && modCount > 0 ? modCount : undefined;
+                            const groupBadge = group.id === 'injections' ? injectionCount : group.id === 'mods' && modCount > 0 ? modCount : undefined;
                             return (
                                 <section key={group.id}>
                                     <button
@@ -164,7 +195,7 @@ export function ContextNavigationDrawer() {
                                         <span className="flex-1 text-left">{group.label}</span>
                                         {groupBadge !== undefined && <span className="text-terminal font-mono">{groupBadge}</span>}
                                     </button>
-                                    {isExpanded && <div className="pb-1">{legacyLeaves[group.id].map((leaf) => <NavRow key={leaf.id} leaf={leaf} />)}</div>}
+                                    {isExpanded && (group.id === 'injections' ? <InjectionQuickControls /> : <div data-motion="reveal" className="pb-1">{legacyLeaves[group.id].map((leaf) => <NavRow key={leaf.id} leaf={leaf} />)}</div>)}
                                 </section>
                             );
                         })}

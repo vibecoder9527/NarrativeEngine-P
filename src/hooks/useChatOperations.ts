@@ -1,10 +1,18 @@
 import { useState, useRef, useEffect } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../store/useAppStore';
+import { applyActiveSlotThinking } from '../store/slices/slotThinking';
 import { runTurn } from '../services/turn/turnOrchestrator';
+import { resolveGalleryRecall } from '../services/gallery/galleryIndex';
+import { formatAttachmentBlock } from '../services/vision/describeImage';
 import { commitPendingTurn, findRetryableMessage, persistPendingTurn } from '../services/turn/pendingCommit';
 import { debouncedSaveCampaignState } from '../store/slices/campaignSlice';
 import type { InventoryProposal } from '../types';
+import { isCombatToolAllowed } from '../services/combat/combatProposal';
+import { isAbilityToolAllowed } from '../services/combat/abilityProposalArgs';
+import { stageAbilityProposal } from '../services/combat/abilityProposal';
+import { stageProposal } from '../services/combat/combatController';
+import { abortCombatNarration } from '../services/combat/combatNarration';
 import type { useSceneContinue } from '../components/hooks/useSceneContinue';
 
 /**
@@ -21,6 +29,8 @@ export function useChatOperations({
     setArmedAskGmBrief,
     sceneContinue,
     checkAndSealChapter,
+    takeAttachment,
+    hasAttachment,
 }: {
     input: string;
     setInput: (v: string) => void;
@@ -30,20 +40,16 @@ export function useChatOperations({
     setArmedAskGmBrief: (v: { campaignId: string; text: string } | null) => void;
     sceneContinue: ReturnType<typeof useSceneContinue>;
     checkAndSealChapter: (campaignId: string) => void;
+    /** Vision v1.5 — consume the pending chat image, if any. Called once per
+     *  send, and clears the composer chip. Returns null when nothing is attached. */
+    takeAttachment?: () => { caption: string; localPath: string } | null;
+    /** True when an image is staged. Lets an image-only message through the
+     *  empty-input guard — sending a picture with no words is a real message. */
+    hasAttachment?: () => boolean;
 }) {
-    const context = useAppStore(s => s.context);
     const activeCampaignId = useAppStore(s => s.activeCampaignId);
     const deepArmed = useAppStore(s => s.deepArmed);
     const setDeepArmed = useAppStore(s => s.setDeepArmed);
-
-    const { settings, loreChunks, npcLedger, archiveIndex } = useAppStore(
-        useShallow(s => ({
-            settings: s.settings,
-            loreChunks: s.loreChunks,
-            npcLedger: s.npcLedger,
-            archiveIndex: s.archiveIndex,
-        }))
-    );
 
     const {
         setArchiveIndex, updateLastAssistant, updateLastAssistantMessage, updateContext, setCondensed,
@@ -95,6 +101,10 @@ export function useChatOperations({
     const abortControllerRef = useRef<AbortController | null>(null);
     const streamStartRef = useRef<number>(0);
 
+    useEffect(() => useAppStore.subscribe((state, prev) => {
+        if (state.context?.combatFallen && !prev.context?.combatFallen) setPendingProposal(null);
+    }), []);
+
     useEffect(() => {
         if (pipelinePhase === 'generating') {
             streamStartRef.current = Date.now();
@@ -120,7 +130,9 @@ export function useChatOperations({
 
     const handleSend = async (overrideText?: string, deepSearch = false) => {
         const textToUse = overrideText || input.trim();
-        if (!textToUse || isStreaming || oocBusy) return;
+        const imageOnly = !textToUse && !overrideText && !!hasAttachment?.();
+        if ((!textToUse && !imageOnly) || isStreaming || oocBusy) return;
+        if (useAppStore.getState().combatSession) return;
 
         // WO-A2 §2.1 Trigger B — first-send intercept. If no PC exists and the
         // user hasn't dismissed the prompt for this campaign, block the send
@@ -138,6 +150,21 @@ export function useChatOperations({
             st.updateContext({ pcPromptDismissed: true } as never);
         }
 
+        // Vision v1.5 — fold the attached image's caption into this turn. It goes
+        // into BOTH the model text and the display text: the story model needs it
+        // to answer, and the archive stores `displayInput`, so leaving it out
+        // there would make the scene unreadable later ("what do you think of her?"
+        // with no her). The picture itself never leaves the machine.
+        const attachment = takeAttachment?.() ?? null;
+        const attachmentBlock = attachment?.caption.trim()
+            ? formatAttachmentBlock(attachment.caption)
+            : '';
+        const composedText = attachmentBlock
+            ? (textToUse ? `${attachmentBlock}
+
+${textToUse}` : attachmentBlock)
+            : textToUse;
+
         const useDeepSearch = deepSearch || deepArmed;
         if (deepArmed) setDeepArmed(false);
 
@@ -153,6 +180,16 @@ export function useChatOperations({
         // once even if the turn errors mid-stream (mirrors armedRoll/armedLoot).
         const useArmedOneShot = useAppStore.getState().armedOneShot;
         useAppStore.getState().setArmedOneShot(null);
+
+        // Image Gallery recall: capture then clear before runTurn, exactly like the
+        // one-shot above, so an armed image fires once even if the turn errors.
+        const galleryState = useAppStore.getState();
+        // Match only player text, never attachment captions, history, or engine directives.
+        // Keyword settings always live on stored rows, including edited generated images.
+        const useArmedGalleryRecall = resolveGalleryRecall(
+            textToUse, galleryState.context.galleryUploads ?? [], galleryState.armedGalleryRecall,
+        );
+        useAppStore.getState().setArmedGalleryRecall(null);
 
         // Absolute Command v1: capture then clear before runTurn, mirroring
         // armedOneShot. Fires exactly once; the command block travels as a
@@ -189,8 +226,6 @@ export function useChatOperations({
         // turn's abort signal via `AbortSignal.any`.
         directorAbortRef.current = new AbortController();
 
-        const storeSnapshot = useAppStore.getState();
-
         // Swipe Generation v1 — commit any pending turn BEFORE the next turn's
         // gatherContext. The previous turn's post-turn work (archive append,
         // agency tick, arc tick, witness capture) must fire on the variant the
@@ -198,6 +233,13 @@ export function useChatOperations({
         // swipe result still streaming in the background finishes and fills its
         // slot (the onDone guard drops it silently once commit fired).
         await commitPendingTurn().catch(e => console.warn('[ChatArea] commit failed:', e));
+
+        // Read the store AFTER the commit. A snapshot taken before it built every turn
+        // from the state one commit behind: the new scene, NPC updates, on-stage cast,
+        // agency digest and scene stakes all reached the writer a turn late.
+        const storeSnapshot = useAppStore.getState();
+        const { settings, context, loreChunks, npcLedger, archiveIndex } = storeSnapshot;
+
         const storyProvider = storeSnapshot.getActiveStoryEndpoint();
         if (!storyProvider) return;
         const useAskGmBrief = armedAskGmBrief?.campaignId === activeCampaignId ? armedAskGmBrief.text : undefined;
@@ -207,8 +249,10 @@ export function useChatOperations({
         }
 
         await runTurn({
-            input: textToUse,
-            displayInput: textToUse,
+            input: composedText,
+            displayInput: composedText,
+            attachmentUrl: attachment?.localPath || undefined,
+            armedGalleryRecall: useArmedGalleryRecall,
             settings,
             context,
             messages: storeSnapshot.messages,
@@ -245,16 +289,24 @@ export function useChatOperations({
             armedOneShot: useArmedOneShot,
             absoluteCommand: useAbsoluteCommand,
             getFreshAuxiliaryProvider: () => {
-                const aux = useAppStore.getState().getActiveAuxiliaryEndpoint();
-                return aux?.modelName ? aux : useAppStore.getState().getActiveStoryEndpoint();
+                const live = useAppStore.getState();
+                const aux = live.getActiveAuxiliaryEndpoint();
+                // A story fallback is still doing the auxiliary job, so it takes the auxiliary slot's thinking.
+                return aux?.modelName ? aux : applyActiveSlotThinking(live.settings, 'auxiliary', live.getActiveStoryEndpoint());
             },
             nextTurnOocBrief: useAskGmBrief,
             directorSkipController: directorAbortRef.current,
+            combatToolAllowed: isCombatToolAllowed(context, storeSnapshot.combatSession, storeSnapshot.combatProposal),
+            abilityToolAllowed: isAbilityToolAllowed(context, storeSnapshot.combatSession, storeSnapshot.abilityProposal),
         }, {
             onCheckingNotes: setIsCheckingNotes,
             addMessage: storeSnapshot.addMessage,
             updateLastAssistant: updateLastAssistant,
             updateLastMessage: storeSnapshot.updateLastMessage,
+            updateMessageById: (id, patch) => useAppStore.setState(live => {
+                if (live.activeCampaignId !== storeSnapshot.activeCampaignId) return live;
+                return { messages: live.messages.map(message => message.id === id ? { ...message, ...patch } : message) };
+            }),
             updateLastAssistantMessage: updateLastAssistantMessage,
             updateContext: updateContext,
             getFreshLocationState: () => {
@@ -284,6 +336,8 @@ export function useChatOperations({
             archiveNPC: storeSnapshot.archiveNPC,
             restoreNPC: storeSnapshot.restoreNPC,
             stageInventoryProposal: (proposal) => setPendingProposal(proposal),
+            stageCombatProposal: (proposal) => stageProposal(proposal),
+            stageAbilityProposal: (proposal) => stageAbilityProposal(proposal),
             // Durable-commit v1: flush the finished turn (text + pendingCommit + swipe
             // set) the moment it is staged, so an improper close or an idle timeout
             // before the deferred commit leaves a recoverable turn on disk instead of
@@ -314,6 +368,7 @@ export function useChatOperations({
         // Scene Continue v1: abort an in-flight continue too (the global Stop owns
         // every streaming operation — no second stop button is built).
         sceneContinue.getAbortController()?.abort();
+        abortCombatNarration();
         setStreaming(false);
         setIsCheckingNotes(false);
         setLoadingStatus(null);

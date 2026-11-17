@@ -497,6 +497,18 @@ cannot express and the loader cannot order. Use the event bus
 (§"The event bus") or facts registry (§"Publishing facts") for soft
 mod-to-mod relationships.
 
+### `keepOnCleanCopy` — setup that survives a restart
+
+A clean campaign copy keeps the world and leaves the story behind. Tables stay
+behind by default, because the host cannot tell what a mod's records mean. Set
+`"keepOnCleanCopy": true` on a table that holds setup rather than play, such as
+definitions or settings. Leave it off anything that records what happened, or
+the fresh campaign inherits it.
+
+```json
+{ "name": "settings", "recordShape": "single-object", "keepOnCleanCopy": true }
+```
+
 ### `migrateFrom` — adopting a retired campaign file
 
 Phase 8.5 added one optional field to a table declaration:
@@ -820,7 +832,7 @@ unfreezing this.
 |---|---|---|
 | `campaignId` | `string \| null` | The active campaign, or `null` at load before one is open. |
 | `playerInput` | `string` | The player's input for the current turn. |
-| `messages` | `readonly ChatMessage[]` | The chat history. |
+| `messages` | `readonly ChatMessage[]` | The chat history, including the tool results the engine recorded mid-turn (`role: 'tool'`, the tool's name in `name`). |
 | `archiveIndex` | `readonly ArchiveIndexEntry[]` | Long-term memory index. |
 | `chapters` | `readonly ModChapter[]` | Projected `ArchiveChapter`. `sealedAt: number \| null` — `null` is the open chapter. Read-only; sealing is the host's. |
 | `timeline` | `readonly TimelineEvent[]` | The campaign timeline. Append through `write.addTimelineEvent`. |
@@ -831,7 +843,7 @@ unfreezing this.
 | `playerCharacter` | `PlayerCharacter \| null` | The PC. |
 | `characterSheet` | `CharacterProfile` | The character sheet. Whole-replacement writable. |
 | `inventory` | `readonly InventoryItem[]` | The inventory. Whole-replacement writable. |
-| `location` | `ModLocation` | `{ currentPlaceId, currentFeature, ledger }`. The ledger is whole-replacement writable. |
+| `location` | `ModLocation` | `{ currentPlaceId, currentFeature, ledger, travel, worldDay }`. The ledger is whole-replacement writable. `travel`/`worldDay` are read-only journey state (WO 6.2). |
 
 ### NPC entries — Phase 9.1 §5.1
 
@@ -882,7 +894,7 @@ alias so existing JSDoc `@param {NPCEntry}` references keep compiling.
 | `archiveNPC(id, turn, reason)` | — | Pairs with `restoreNPC`. |
 | `restoreNPC(id)` | — | |
 | `addNpcSuggestions(names, context?)` | — | Append-only; needs no read. |
-| `addMessage(msg)` | `ChatMessage` | |
+| `addMessage(msg)` | `ChatMessage` | `role` is `'user'`, `'assistant'` or `'system'`. A `'tool'` message is refused: only the engine records those, paired with the call they answer. |
 | `addTimelineEvent(event)` | `TimelineEvent` | Append-only, deduped by `id`. |
 | `updatePlayerCharacter(patch)` | `Partial<PlayerCharacter>` | |
 | `setCharacterSheet(profile)` | `CharacterProfile` | **Whole-replacement** — pair with `data.characterSheet`. |

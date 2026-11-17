@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import { LocationImageSection } from './LocationImageSection';
 import { Link2, Trash2, X } from 'lucide-react';
 import type { LocationEntry, LocationConnection } from '../../types';
 import { connectionBand } from '../../services/locationParser';
@@ -16,6 +18,10 @@ function inputClass(enabled: boolean): string {
     return `w-full bg-void border border-border rounded px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-dim/50 focus:outline-none focus:border-terminal transition-colors ${enabled ? '' : 'opacity-80 cursor-default'}`;
 }
 
+/** Map position inputs as typed. null marks text the browser cannot read as a
+ *  number, which a number input reports as '' and would otherwise pass as blank. */
+export type CoordinateDraft = Record<'x' | 'y', string | null>;
+
 type Props = {
     form: Partial<LocationEntry>;
     setForm: React.Dispatch<React.SetStateAction<Partial<LocationEntry>>>;
@@ -30,6 +36,9 @@ type Props = {
     setNewConnectionBand: React.Dispatch<React.SetStateAction<DistanceBand>>;
     newConnectionNote: string;
     setNewConnectionNote: React.Dispatch<React.SetStateAction<string>>;
+    coordinateDraft: CoordinateDraft;
+    setCoordinateDraft: React.Dispatch<React.SetStateAction<CoordinateDraft>>;
+    coordinatesInvalid: boolean;
     locationLedger: LocationEntry[];
     onStartEditing: () => void;
     onSetAsCurrent: (loc: LocationEntry) => void;
@@ -46,15 +55,62 @@ export function LocationEditForm({
     newConnectionTo, setNewConnectionTo,
     newConnectionBand, setNewConnectionBand,
     newConnectionNote, setNewConnectionNote,
+    coordinateDraft, setCoordinateDraft, coordinatesInvalid,
     locationLedger,
     onStartEditing, onSetAsCurrent, onCancel, onSave,
     onAddConnection, onRemoveConnection, onDelete,
 }: Props) {
+    const [imageBusy, setImageBusy] = useState(false);
+    // React skips onChange while a number input holds unreadable text (its value
+    // stays ''), so onInput is what notices it.
+    const readAxis = (axis: 'x' | 'y') => (event: React.FormEvent<HTMLInputElement>) => {
+        const value = event.currentTarget.validity.badInput ? null : event.currentTarget.value;
+        setCoordinateDraft(previous => ({ ...previous, [axis]: value }));
+    };
     return (
         <div className="flex-1 overflow-y-auto p-6 space-y-4">
+            {isEditing && <p role="status" className="text-xs text-text-dim">Editing world facts. Position correction ends the current journey without spending a day.</p>}
+            {renderedForm.placementIssue && <div role="status" className="text-xs text-warning">{renderedForm.placementIssue}</div>}
+            {/* Transit nodes take their position from the two places they join. */}
+            {isEditing && renderedForm.kind !== 'transit' ? (
+                <Field label="Map position">
+                    <div className="grid grid-cols-2 gap-2">
+                        {(['x', 'y'] as const).map(axis => (
+                            <label key={axis} className="flex items-center gap-1.5 text-[10px] uppercase text-text-dim">
+                                {axis}
+                                <input type="number" min={0} max={999} step={1} inputMode="numeric"
+                                    aria-label={`Map ${axis.toUpperCase()} coordinate`} aria-invalid={coordinatesInvalid || undefined}
+                                    value={coordinateDraft[axis] ?? ''} className={inputClass(true)}
+                                    onChange={readAxis(axis)} onInput={readAxis(axis)} />
+                            </label>
+                        ))}
+                    </div>
+                    <p className="mt-1 text-[10px] text-text-dim">Leave blank and the World Map places it. Hover a map cell to read its coordinates.</p>
+                    {coordinatesInvalid && <p role="alert" className="mt-1 text-xs text-danger">Enter whole numbers from 0 to 999 for both X and Y, or leave both blank.</p>}
+                </Field>
+            ) : renderedForm.coordinates && (isEditing || (renderedForm.knowledge !== 'rumoured' && renderedForm.knowledge !== 'secret')) && <div className="text-xs text-text-dim">Map coordinates: {renderedForm.coordinates.x}, {renderedForm.coordinates.y}</div>}
+            <Field label="Character knowledge">
+                <select aria-label="Character knowledge" className={inputClass(isEditing)} disabled={!isEditing}
+                    value={renderedForm.knowledge ?? 'known'} onChange={event => setForm(previous => ({ ...previous, knowledge: event.target.value as LocationEntry['knowledge'] }))}>
+                    <option value="rumoured">Rumoured — approximate whereabouts</option>
+                    <option value="known">Known — reliable location</option>
+                    <option value="visited">Visited</option>
+                    <option value="secret">Secret — hidden from character</option>
+                </select>
+            </Field>
+            <Field label="What the character knows">
+                <input aria-label="What the character knows" className={inputClass(isEditing)} disabled={!isEditing}
+                    value={renderedForm.knowledgeNote ?? ''} maxLength={240}
+                    onChange={event => setForm(previous => ({ ...previous, knowledgeNote: event.target.value }))} />
+            </Field>
+            {renderedForm.knowledge === 'rumoured' && <p className="text-xs text-text-dim">Exact whereabouts unknown. Investigate the marked area or obtain reliable directions, then change knowledge to Known.</p>}
+            {isEditing && <label className="flex items-center gap-2 text-xs">
+                <input type="checkbox" checked={Boolean(form.pinned)} onChange={event => setForm({ ...form, pinned: event.target.checked })} />
+                Pin in locations
+            </label>}
             <div className="flex items-center justify-between gap-2 pr-8">
                 <h2 className="text-terminal text-base font-bold tracking-widest uppercase">
-                    {isEditing ? (selectedId ? 'Edit Place' : 'New Place') : 'Place Details'}
+                    {isEditing ? (selectedId ? 'Edit Location' : 'New Location') : 'Location Details'}
                 </h2>
                 <div className="flex gap-2">
                     {!isEditing && selectedId && (
@@ -63,17 +119,19 @@ export function LocationEditForm({
                                 onClick={onStartEditing}
                                 className="px-3 py-1.5 border border-border rounded text-[10px] uppercase tracking-wider text-text-dim hover:text-terminal hover:border-terminal transition-colors"
                             >
-                                Edit
+                                Edit world
                             </button>
-                            <button
+
+                        </>
+                    )}
+                    {isEditing && selectedId && (<button
                                 onClick={() => onSetAsCurrent(form as LocationEntry)}
+                                title="Correct the current position without travelling or spending a day. Ends any active journey."
                                 disabled={!form.id}
                                 className="px-3 py-1.5 border border-terminal/30 rounded text-[10px] uppercase tracking-wider text-terminal hover:bg-terminal/10 transition-colors disabled:opacity-30"
                             >
-                                Set as Current
-                            </button>
-                        </>
-                    )}
+                                Correct player position here
+                            </button>)}
                     {isEditing && (
                         <>
                             <button
@@ -84,7 +142,8 @@ export function LocationEditForm({
                             </button>
                             <button
                                 onClick={onSave}
-                                className="px-3 py-1.5 border border-terminal bg-terminal/10 rounded text-[10px] uppercase tracking-wider text-terminal hover:bg-terminal/20 transition-colors"
+                                disabled={imageBusy || coordinatesInvalid}
+                                className="px-3 py-1.5 border border-terminal bg-terminal/10 rounded text-[10px] uppercase tracking-wider text-terminal hover:bg-terminal/20 transition-colors disabled:opacity-40"
                             >
                                 Save
                             </button>
@@ -92,6 +151,13 @@ export function LocationEditForm({
                     )}
                 </div>
             </div>
+
+            <LocationImageSection
+                location={{ ...renderedForm, features: isEditing ? featuresDraft.split(',').map(s => s.trim()).filter(Boolean) : renderedForm.features }}
+                isEditing={isEditing}
+                onChange={image => setForm(prev => ({ ...prev, image }))}
+                onBusyChange={setImageBusy}
+            />
 
             {/* Name */}
             <Field label="Name">
@@ -128,6 +194,22 @@ export function LocationEditForm({
                     />
                 </Field>
             </div>
+
+            {/* Kind — WO 4.1 §2. A `kind` selector next to the existing fields.
+                Defaults to `place`; a transit row is treated by the solver as a
+                waypoint on the edge between the two places it connects, not as a
+                free vertex. Explicit data — never inferred from the name. */}
+            <Field label="Kind">
+                <select
+                    value={renderedForm.kind ?? 'place'}
+                    onChange={e => setForm(prev => ({ ...prev, kind: e.target.value as LocationEntry['kind'] }))}
+                    disabled={!isEditing}
+                    className={inputClass(isEditing)}
+                >
+                    <option value="place">Location (a destination)</option>
+                    <option value="transit">Transit (road / route between two locations)</option>
+                </select>
+            </Field>
 
             {/* Description */}
             <Field label="Description">
@@ -176,6 +258,7 @@ export function LocationEditForm({
 
             {/* Connections */}
             <Field label="Connections">
+                {isEditing && <p className="text-xs text-text-dim">Passages apply outbound from this place. Edit the destination separately for a return passage. Tunnel duration is in minutes; portals are instant.</p>}
                 <div className="space-y-2">
                     {(renderedForm.connections ?? []).length > 0 ? (
                         <div className="space-y-1">
@@ -189,6 +272,15 @@ export function LocationEditForm({
                                             <span className="text-text-dim text-[10px] ml-1">({connectionBand(c)})</span>
                                             {c.note && <span className="text-text-dim text-[10px] ml-1">— {c.note}</span>}
                                         </span>
+                                        {isEditing && <>
+                                            <select aria-label={`Outbound passage to ${other?.name ?? c.toId}`} className={inputClass(true)} value={c.passage ?? ''}
+                                                onChange={event => setForm(prev => ({ ...prev, connections: (prev.connections ?? []).map(edge => edge.toId === c.toId ? { ...edge, passage: (event.target.value || undefined) as LocationConnection['passage'], durationMinutes: event.target.value === 'tunnel' ? (edge.durationMinutes ?? 60) : undefined } : edge) }))}>
+                                                <option value="">Overland</option><option value="ferry">Ferry</option><option value="portal">Portal</option><option value="tunnel">Tunnel</option>
+                                            </select>
+                                            {c.passage === 'tunnel' && <input type="number" min={1} max={175200} aria-label={`Tunnel minutes to ${other?.name ?? c.toId}`} value={c.durationMinutes ?? 60}
+                                                onChange={event => setForm(prev => ({ ...prev, connections: (prev.connections ?? []).map(edge => edge.toId === c.toId ? { ...edge, durationMinutes: Math.min(175200, Math.max(1, Math.round(Number(event.target.value) || 1))) } : edge) }))} className={inputClass(true)} />}
+                                        </>}
+                                        {!isEditing && c.passage && <span>{c.passage}{c.passage === 'tunnel' ? ` · ${c.durationMinutes} min` : ''}</span>}
                                         {isEditing && (
                                             <button
                                                 onClick={() => onRemoveConnection(c.toId)}
@@ -214,7 +306,7 @@ export function LocationEditForm({
                                 onChange={e => setNewConnectionTo(e.target.value)}
                                 className="flex-1 bg-void border border-border rounded px-2 py-1.5 text-xs text-text-primary"
                             >
-                                <option value="">Select place...</option>
+                                <option value="">Select location...</option>
                                 {locationLedger
                                     .filter(l => l.id !== selectedId)
                                     .map(l => (

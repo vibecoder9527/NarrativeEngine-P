@@ -4,12 +4,80 @@ import { buildDriftAlert, buildKnowledgeBoundary, buildReactionMenuLine } from '
 import { relationBand, describeHex } from '../npc/agency/agencyBands';
 import { readPcAffinity, relationToward } from '../npc/affinityAccess';
 import { minifyLoreChunk, minifyNPC } from '../turn/contextMinifier';
+import { clipLine, npcFieldLimits, NPC_FIELD_FLOORS, type NpcFieldLimits } from '../npc/npcFieldLimits';
 import { resolveTimeline, formatResolvedForContext } from '../campaign-state/timelineResolver';
 import { isFactActive, renderRegisterForPayload } from '../campaign-state/divergenceRegister';
 import { isKnownToAnyOnStage, parseKnownByToken } from '../campaign-state/knowledgeScope';
 import { dedupElevatedScenes, type ElevatedScene } from '../archive-memory/dynamicElevation';
 import { renderSlottedRagBlock, type SlottedRagSnippet } from '../archive-memory/slottedRag';
+import { createWitnessResolver, witnessNames } from '../npc/witnessResolve';
 import type { TraceCollector } from './traceCollector';
+import { fitBlock, fitLines, fitText } from './fitToBudget';
+
+// ── Context Allocation: which row each world block draws from ──
+export type WorldRow = 'npcs' | 'facts' | 'recall' | 'lore';
+export type WorldAllocation = {
+    /** Shared pool for Automatic rows (today's world budget). */
+    pool?: number;
+    /** Guaranteed slice for Automatic NPCs before they draw on the pool. */
+    npcFloor?: number;
+    /** Custom caps; undefined = Automatic (shares the pool). */
+    npcs?: number;
+    facts?: number;
+    recall?: number;
+    lore?: number;
+};
+type WorldBlock = { source: string; content: string; tokens: number; reason: string; fit?: (budget: number) => string };
+const WORLD_BLOCK_ROW: Record<string, WorldRow> = {
+    'Active NPCs': 'npcs',
+    'Agency Digest': 'npcs',
+    'Archive Recall': 'recall',
+    'Recent Scene Events': 'recall',
+    'Dynamic Elevation': 'recall',
+    'Slotted RAG': 'recall',
+    'Deep Archive Context': 'recall',
+    'RAG Lore': 'lore',
+    'Raw Lore (Legacy)': 'lore',
+    'Arc Digest': 'lore',
+    'Scoped Knowledge': 'facts',
+    'Semantic Facts': 'facts',
+    'Resolved World State': 'facts',
+};
+const WORLD_ROW_LABEL: Record<WorldRow, string> = {
+    npcs: 'Active NPCs',
+    facts: 'Canon Facts',
+    recall: 'Archive Recall',
+    lore: 'Lore',
+};
+
+/**
+ * Public facts trimmed to `cap`: pinned facts first, then the newest, rendered in
+ * their usual order. Deterministic for a given register and cap, so the cached
+ * [ESTABLISHED FACTS] block does not change between turns.
+ */
+function fitPublicFacts(register: DivergenceRegister, chapters: ArchiveChapter[] | undefined, fullText: string, cap: number): string {
+    if (cap <= 0) return '';
+    if (countTokens(fullText) <= cap) return fullText;
+    const entries = register.entries;
+    const rank = entries.map((e, i) => ({ i, pinned: !!e.pinned }))
+        .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.i - a.i)
+        .map(r => r.i);
+    const render = (k: number) => {
+        const keep = new Set(rank.slice(0, k));
+        return renderRegisterForPayload({ ...register, entries: entries.filter((_, i) => keep.has(i)) }, chapters, undefined, undefined, true);
+    };
+    let lo = 0;
+    let hi = entries.length;
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        const text = render(mid);
+        if (text && countTokens(text) <= cap) lo = mid;
+        else if (!text) lo = mid; // nothing active yet in this subset — keep growing
+        else hi = mid - 1;
+    }
+    const text = lo > 0 ? render(lo) : '';
+    return text && countTokens(text) <= cap ? text : '';
+}
 
 const RECENT_SCENE_WINDOW = 3;      // mobile used 2; desktop can see a touch deeper
 const SCENE_EVENTS_TOKEN_BUDGET = 350; // mobile rationed ~200; desktop has headroom
@@ -31,7 +99,7 @@ function fieldTagMatches(
     return tags.some(t => plannerTags.has(t));
 }
 
-export function buildCoreDirective(npc: NPCEntry, relationshipMemoryEnabled = false): string {
+export function buildCoreDirective(npc: NPCEntry, relationshipMemoryEnabled = false, limits: NpcFieldLimits = NPC_FIELD_FLOORS): string {
     const parts: string[] = [];
     // Routed through the one affinity accessor (WO-4 §2). The `pcRelation` arm
     // preserves the pre-refactor `npc.pcRelation !== undefined` branch exactly;
@@ -40,13 +108,7 @@ export function buildCoreDirective(npc: NPCEntry, relationshipMemoryEnabled = fa
     const affinityLabel = affinityRead.kind === 'pcRelation' ? relationBand(affinityRead.value) : undefined;
     if (affinityLabel) parts.push(`[Aff: ${affinityLabel}]`);
     if (npc.personalityHex) parts.push(`Personality: ${describeHex(npc.personalityHex)}`);
-    if (npc.wants?.short?.[0]) {
-        const s = npc.wants.short[0];
-        parts.push(`NOW: ${s.length > 40 ? s.substring(0, 40) + '\u2026' : s}`);
-    } else if (npc.drives?.sceneWant) {
-        const sw = npc.drives.sceneWant;
-        parts.push(`NOW: ${sw.length > 40 ? sw.substring(0, 40) + '\u2026' : sw}`);
-    }
+    if (npc.wants?.short?.[0]) parts.push(`NOW: ${clipLine(npc.wants.short[0], limits.now)}`);
     // NPC Signature Kit (v1) — durable loadout rides CORE so scene-tag filtering
     // can never drop it. The anti-drift analogue of personalityHex.
     if (npc.signatureKit) {
@@ -63,54 +125,39 @@ export function buildCoreDirective(npc: NPCEntry, relationshipMemoryEnabled = fa
 function buildExtendedDirective(
     npc: NPCEntry,
     plannerTags: Set<SceneEventType> | null,
+    limits: NpcFieldLimits,
 ): string {
     const parts: string[] = [];
-    if (npc.wants?.long) {
-        parts.push(`GOAL: ${npc.wants.long.length > 80 ? npc.wants.long.substring(0, 80) + '\u2026' : npc.wants.long}`);
-    }
-    if (npc.wants?.medium?.[0]) {
-        const m = npc.wants.medium[0];
-        parts.push(`PURSUING: ${m.length > 60 ? m.substring(0, 60) + '\u2026' : m}`);
-    } else if (npc.drives && !npc.wants) {
-        const driveParts: string[] = [];
-        if (npc.drives.sessionWant) driveParts.push(npc.drives.sessionWant.length > 80 ? npc.drives.sessionWant.substring(0, 80) + '\u2026' : npc.drives.sessionWant);
-        if (npc.drives.coreWant) driveParts.push(npc.drives.coreWant.length > 80 ? npc.drives.coreWant.substring(0, 80) + '\u2026' : npc.drives.coreWant);
-        if (driveParts.length > 0) parts.push(`WANTS: ${driveParts.join(' \u2190 ')}`);
-    }
+    if (npc.wants?.long) parts.push(`GOAL: ${clipLine(npc.wants.long, limits.goal)}`);
+    if (npc.wants?.medium?.[0]) parts.push(`PURSUING: ${clipLine(npc.wants.medium[0], limits.pursuing)}`);
     if (npc.hardBoundaries?.length && fieldTagMatches('hardBoundaries', npc.fieldTags, plannerTags)) {
-        parts.push(`WON'T: ${npc.hardBoundaries.map(b => b.length > 40 ? b.substring(0, 40) + '\u2026' : b).join('; ')}`);
+        parts.push(`WON'T: ${npc.hardBoundaries.map(b => clipLine(b, limits.boundary)).join('; ')}`);
     }
     if (npc.softBoundaries?.length && fieldTagMatches('softBoundaries', npc.fieldTags, plannerTags)) {
-        parts.push(`RESENTS: ${npc.softBoundaries.map(b => b.length > 40 ? b.substring(0, 40) + '\u2026' : b).join('; ')}`);
+        parts.push(`RESENTS: ${npc.softBoundaries.map(b => clipLine(b, limits.boundary)).join('; ')}`);
     }
     if (npc.behavioralTriggers?.length && fieldTagMatches('behavioralTriggers', npc.fieldTags, plannerTags)) {
         for (const t of npc.behavioralTriggers) {
-            parts.push(`ON "${t.keyword}": ${t.shift.length > 50 ? t.shift.substring(0, 50) + '\u2026' : t.shift}`);
+            parts.push(`ON "${t.keyword}": ${clipLine(t.shift, limits.trigger)}`);
         }
     }
     if (npc.voice && fieldTagMatches('voice', npc.fieldTags, plannerTags)) {
-        parts.push(`Voice: ${npc.voice.length > 60 ? npc.voice.substring(0, 60) + '\u2026' : npc.voice}`);
+        parts.push(`Voice: ${clipLine(npc.voice, limits.voice)}`);
     }
     if (npc.exampleOutput && fieldTagMatches('exampleOutput', npc.fieldTags, plannerTags)) {
-        parts.push(`Example: ${npc.exampleOutput.length > 80 ? npc.exampleOutput.substring(0, 80) + '\u2026' : npc.exampleOutput}`);
+        parts.push(`Example: ${clipLine(npc.exampleOutput, limits.example)}`);
     }
     return parts.length > 0 ? parts.join(' | ') : '';
 }
 
-function renderSceneEvents(events: SceneEvent[]): string {
-    if (!events || events.length === 0) return '';
-    return events
-        .slice()
-        .sort((a, b) => (b.importance ?? 0) - (a.importance ?? 0))
-        .map(e => {
-            const parts = [`[${e.eventType}] ${e.text}`];
-            if (e.cause && e.result) parts.push(`(${e.cause} → ${e.result})`);
-            else if (e.cause) parts.push(`(cause: ${e.cause})`);
-            else if (e.result) parts.push(`(result: ${e.result})`);
-            return parts.join(' ');
-        })
-        .join('\n');
+function renderSceneEventLine(e: SceneEvent): string {
+    const parts = [`[${e.eventType}] ${e.text}`];
+    if (e.cause && e.result) parts.push(`(${e.cause} → ${e.result})`);
+    else if (e.cause) parts.push(`(cause: ${e.cause})`);
+    else if (e.result) parts.push(`(result: ${e.result})`);
+    return parts.join(' ');
 }
+
 
 
 export function buildWorld(opts: {
@@ -133,9 +180,11 @@ export function buildWorld(opts: {
     arcDigest?: string;
     budgetWorld: number;
     npcBudgetFloor: number;
+    /** Context Allocation caps for this turn (contextAllocation.ts). Absent → every
+     *  row is Automatic: the shared pool is `budgetWorld` and NPCs get `npcBudgetFloor`. */
+    allocation?: WorldAllocation;
     plannerEventTypes?: SceneEventType[];
     matureMode?: boolean;
-    isDebug: boolean;
     collector: TraceCollector;
     // WO-11: synopsis-tier scenes surfaced verbatim below the cache boundary
     // for this turn only. Each carries a chapterId for the labeled rendering.
@@ -167,9 +216,9 @@ export function buildWorld(opts: {
         arcDigest,
         budgetWorld,
         npcBudgetFloor,
+        allocation,
         plannerEventTypes: plannerEventTypesOpt,
         matureMode,
-        isDebug,
         collector,
         elevatedScenes,
         slottedRagSnippets,
@@ -177,7 +226,8 @@ export function buildWorld(opts: {
     } = opts;
 
     // --- 3. Gather trimmable World Context (Medium Priority) ---
-    const worldBlocks: { source: string; content: string; tokens: number; reason: string }[] = [];
+    // `fit` trims a block to an allowance; blocks without one use the generic line trimmer.
+    const worldBlocks: WorldBlock[] = [];
     let divergenceRegText = '';
     let divergenceTokens = 0;
     // WO-4 §4: the on-stage NPC↔NPC relations block is split out of the structural
@@ -196,6 +246,18 @@ export function buildWorld(opts: {
     // The post-filter regular-recall IDs feed elevation dedup; empty set when no recall.
     let regularRecallIds = new Set<string>();
 
+    // Witness labels. Recalled and elevated scenes are never dropped for who saw
+    // them: the narrator remembers everything, and the player character was
+    // usually there. Each scene names the NPCs recorded as present instead, so the
+    // writer can keep what each NPC knows straight. (The old perceptual filter
+    // compared witness names against NPC ids, matched nothing, and emptied recall.)
+    const resolveWitness = createWitnessResolver(npcLedger ?? []);
+    const witnessesBySceneId = new Map((archiveIndex ?? []).map(e => [e.sceneId, e.witnesses]));
+    const pastSceneHeader = (sceneId: string): string => {
+        const names = witnessNames(witnessesBySceneId.get(sceneId), resolveWitness);
+        return names.length > 0 ? `[PAST SCENE — witnessed by ${names.join(', ')}]` : '[PAST SCENE]';
+    };
+
     // Archive Recall
     if (archiveRecall && archiveRecall.length > 0) {
         // Simple dedupe against active history
@@ -204,37 +266,46 @@ export function buildWorld(opts: {
             .filter(m => m.role === 'assistant' && typeof m.content === 'string' && m.content.length > 20)
             .map(m => m.content as string);
 
-        let filteredRecall = archiveRecall.filter(scene => {
+        const filteredRecall = archiveRecall.filter(scene => {
             if (activeAssistantContents.some(asst => scene.content.includes(asst))) return false;
             return true;
         });
-
-        // Perceptual archive filtering: only include scenes witnessed by active NPCs
-        if (archiveIndex && npcLedger && archiveIndex.some(e => e.witnesses && e.witnesses.length > 0)) {
-            const activeNpcIds = new Set(
-                npcLedger.filter(n => !n.archived).map(n => n.id)
-            );
-            if (onStageNpcIds) {
-                for (const id of onStageNpcIds) activeNpcIds.add(id);
-            }
-            const sceneWitnessMap = new Map(archiveIndex.map(e => [e.sceneId, e.witnesses]));
-            filteredRecall = filteredRecall.filter(scene => {
-                const witnesses = sceneWitnessMap.get(scene.sceneId);
-                if (!witnesses || witnesses.length === 0) return true; // broadcast — no witness data
-                return witnesses.some(w => activeNpcIds.has(w));
-            });
-            if (isDebug) {
-                const filtered = archiveRecall.length - filteredRecall.length;
-                if (filtered > 0) collector.addTrace({ source: 'Archive Recall', classification: 'world_context', tokens: 0, reason: `Perceptual filter removed ${filtered} scenes (not witnessed by active NPCs)`, included: false });
-            }
-        }
 
         if (filteredRecall.length > 0) {
             // WO-F (2be3ad5) — drop the internal scene number from the header so it never leaks
             // into the GM prompt. The scene id is a storage detail; the AI should recall scenes by
             // content, not by number (and surgical deletes can leave gaps that would confuse it).
-            const text = `[ARCHIVE RECALL — VERBATIM PAST SCENES]\n${filteredRecall.map(s => `[PAST SCENE]\n${s.content}`).join('\n\n')}\n[END ARCHIVE RECALL]`;
-            worldBlocks.push({ source: 'Archive Recall', content: text, tokens: countTokens(text), reason: `Verbatim history (${filteredRecall.length} scenes)` });
+            // Scenes recalled as a one-line definition (form 'short') are listed after the
+            // verbatim ones, so the budget reaches far more scenes than full text alone.
+            const fullRecall = filteredRecall.filter(s => s.form !== 'short');
+            const shortRecall = filteredRecall.filter(s => s.form === 'short');
+            const fullText = fullRecall.map(s => `${pastSceneHeader(s.sceneId)}\n${s.content}`).join('\n\n');
+            const shortText = shortRecall.length > 0
+                ? `[OTHER RELEVANT PAST SCENES — IN BRIEF]\n${shortRecall.map(s => {
+                    const names = witnessNames(witnessesBySceneId.get(s.sceneId), resolveWitness);
+                    return `- ${s.content}${names.length > 0 ? ` (witnessed by ${names.join(', ')})` : ''}`;
+                }).join('\n')}`
+                : '';
+            const wrapRecall = (full: string, short: string) =>
+                `[ARCHIVE RECALL — VERBATIM PAST SCENES]\n${[full, short].filter(Boolean).join('\n\n')}\n[END ARCHIVE RECALL]`;
+            const text = wrapRecall(fullText, shortText);
+            const reason = shortRecall.length > 0
+                ? `Verbatim history (${fullRecall.length} scenes, ${shortRecall.length} in brief)`
+                : `Verbatim history (${filteredRecall.length} scenes)`;
+            // Over its allowance, the full scene is cut to an excerpt and the brief
+            // reminders are kept; with no room for an excerpt, only reminders remain.
+            const fitRecall = (budget: number): string => {
+                const shell = countTokens(wrapRecall('', shortText));
+                const room = budget - shell - 4;
+                if (fullText && room >= 120) {
+                    const cut = fitText(fullText, room - 2);
+                    const candidate = wrapRecall(cut === fullText ? cut : `${cut} …`, shortText);
+                    if (countTokens(candidate) <= budget) return candidate;
+                }
+                const briefLines = shortText ? shortText.split('\n').slice(1) : [];
+                return fitLines({ head: '[ARCHIVE RECALL — VERBATIM PAST SCENES]\n[OTHER RELEVANT PAST SCENES — IN BRIEF]', lines: briefLines, foot: '[END ARCHIVE RECALL]', budget });
+            };
+            worldBlocks.push({ source: 'Archive Recall', content: text, tokens: countTokens(text), reason, fit: fitRecall });
         }
 
         // Post-filter regular-recall IDs available to elevation dedup.
@@ -262,18 +333,33 @@ export function buildWorld(opts: {
                 .slice()
                 .sort((a, b) => (b.importance ?? 0) - (a.importance ?? 0));
 
+            // Accumulate the rendered text rather than rebuilding it for every
+            // candidate. The previous form passed the whole accumulated list to
+            // `renderSceneEvents` each iteration, which re-sorted a list that
+            // `sortedEvents` had already sorted by the same key and re-rendered
+            // every line it had already rendered.
+            //
+            // The output is byte-identical: sort is stable, so re-sorting an
+            // already-sorted array cannot reorder it, and the lines come from
+            // the same function. Token counts stay exact — counted on the real
+            // accumulated string rather than summed per line, because BPE is
+            // not additive across a line boundary and the golden gates pin
+            // these bytes.
             const includedEvents: SceneEvent[] = [];
+            let accumulatedText = '';
             for (const event of sortedEvents) {
-                const tempText = renderSceneEvents([...includedEvents, event]);
-                if (countTokens(tempText) <= SCENE_EVENTS_TOKEN_BUDGET) {
+                const line = renderSceneEventLine(event);
+                const candidate = accumulatedText ? `${accumulatedText}\n${line}` : line;
+                if (countTokens(candidate) <= SCENE_EVENTS_TOKEN_BUDGET) {
                     includedEvents.push(event);
+                    accumulatedText = candidate;
                 } else {
                     break;
                 }
             }
 
             if (includedEvents.length > 0) {
-                const eventsText = renderSceneEvents(includedEvents);
+                const eventsText = accumulatedText;
                 worldBlocks.push({
                     source: 'Recent Scene Events',
                     content: eventsText,
@@ -288,39 +374,16 @@ export function buildWorld(opts: {
     // surface verbatim below the cache boundary, labeled by chapter. Per WO-11b
     // Correction 1, this renders independently of ordinary recall — evaluated
     // whenever elevatedScenes is non-empty, regardless of whether archiveRecall is
-    // undefined, [], or non-empty. Dedup uses the post-filter regular-recall IDs
-    // (empty set when no regular recall rendered). Perceptual filter: elevated
-    // scenes are subject to the same witness semantics as regular recall — broadcast
-    // scenes (no witness data) always pass; witnessed scenes only if at least one
-    // witness is in the active/on-stage NPC set. An unwitnessed elevated scene must
-    // not surface merely because ordinary recall is empty. The scope was already
+    // undefined, [], or non-empty. Dedup uses the regular-recall IDs (empty set when
+    // no regular recall rendered). Elevated scenes carry the same witness labels as
+    // regular recall. The scope was already
     // restricted to synopsis-tier scenes at gather time (computeSynopsisScope), so
     // the LOD history from WO-09 is never touched — elevation is a new path beside
     // it, not a modification. The elevated block stays a worldBlocks entry with
     // source: 'Dynamic Elevation' so it rides below the cache boundary (never in
     // history, stable, pinned, divergence, or a system message).
     if (elevatedScenes && elevatedScenes.length > 0) {
-        let elevated = dedupElevatedScenes(elevatedScenes, regularRecallIds);
-
-        // Perceptual filter — mirrors the archiveRecall filter above. Applies in
-        // every shape (including when ordinary recall is empty) so an unwitnessed
-        // elevated scene never leaks through.
-        if (archiveIndex && npcLedger && archiveIndex.some(e => e.witnesses && e.witnesses.length > 0)) {
-            const activeNpcIds = new Set(npcLedger.filter(n => !n.archived).map(n => n.id));
-            if (onStageNpcIds) {
-                for (const id of onStageNpcIds) activeNpcIds.add(id);
-            }
-            const sceneWitnessMap = new Map(archiveIndex.map(e => [e.sceneId, e.witnesses]));
-            const before = elevated.length;
-            elevated = elevated.filter(scene => {
-                const witnesses = sceneWitnessMap.get(scene.sceneId);
-                if (!witnesses || witnesses.length === 0) return true; // broadcast
-                return witnesses.some(w => activeNpcIds.has(w));
-            });
-            if (isDebug && before > elevated.length) {
-                collector.addTrace({ source: 'Dynamic Elevation', classification: 'world_context', tokens: 0, reason: `Perceptual filter removed ${before - elevated.length} elevated scene(s) (not witnessed by active NPCs)`, included: false });
-            }
-        }
+        const elevated = dedupElevatedScenes(elevatedScenes, regularRecallIds);
 
         if (elevated.length > 0) {
             // Group by chapterId so each chapter's scenes render under one labeled section.
@@ -332,7 +395,7 @@ export function buildWorld(opts: {
             }
             const sections: string[] = [];
             for (const [chapterId, scenes] of byChapter) {
-                const body = scenes.map(s => `[PAST SCENE]\n${s.content}`).join('\n\n');
+                const body = scenes.map(s => `${pastSceneHeader(s.sceneId)}\n${s.content}`).join('\n\n');
                 sections.push(`[ELEVATED MEMORY — Chapter ${chapterId}]\n${body}\n[END ELEVATED MEMORY]`);
             }
             const text = sections.join('\n\n');
@@ -455,24 +518,39 @@ export function buildWorld(opts: {
         if (activeNPCs.length > 0) {
             const plannerTags = plannerEventTypes.length > 0 ? new Set(plannerEventTypes) : null;
             const onStageSet = new Set(onStageNpcIds ?? []);
-            const npcSegments: { npcId: string; content: string; tokens: number }[] = [];
+            // Only the rendered line is ever read. This used to carry an id and
+            // a token count as well, and the count meant a BPE encode per active
+            // NPC per turn whose result was discarded.
+            const npcSegments: string[] = [];
+            // Per-NPC core line (always-on tier) beside the full line, so the block can be
+            // trimmed NPC by NPC: on-stage cores first, then full detail, then mentioned NPCs.
+            const npcTiers: { core: string; full: string; onStage: boolean }[] = [];
+
+            // Field caps scale with the NPC budget shared by every active NPC
+            // (npcFieldLimits.ts). Only NPCs on stage get the scaled caps; ones merely
+            // mentioned stay at the floor. With no on-stage list, every NPC scales.
+            // A custom Active NPCs allowance scales them instead of the floor.
+            const scaledLimits = npcFieldLimits(allocation?.npcs ?? npcBudgetFloor, activeNPCs.length);
+            const limitsFor = (npc: NPCEntry): NpcFieldLimits =>
+                onStageSet.size === 0 || onStageSet.has(npc.id) ? scaledLimits : NPC_FIELD_FLOORS;
 
             for (const npc of activeNPCs) {
+                const limits = limitsFor(npc);
                 // Core tier — always injected.
-                const coreParts: string[] = [minifyNPC(npc, relationshipMemoryEnabled)];
-                const coreDirective = buildCoreDirective(npc, relationshipMemoryEnabled);
+                const coreParts: string[] = [minifyNPC(npc, limits)];
+                const coreDirective = buildCoreDirective(npc, relationshipMemoryEnabled, limits);
                 if (coreDirective) coreParts.push(coreDirective);
                 const coreLine = coreParts.join(' | ');
 
                 // Extended tier — scene-tagged.
                 const extParts: string[] = [];
-                const extDirective = buildExtendedDirective(npc, plannerTags);
+                const extDirective = buildExtendedDirective(npc, plannerTags, limits);
                 if (extDirective) extParts.push(extDirective);
                 const drift = buildDriftAlert(npc);
                 if (drift && fieldTagMatches('drift', npc.fieldTags, plannerTags)) extParts.push(drift);
                 if (archiveIndex && fieldTagMatches('knowledgeBoundary', npc.fieldTags, plannerTags)) {
                     const divergenceFacts = divergenceRegister?.entries;
-                    const boundary = buildKnowledgeBoundary(npc, archiveIndex, divergenceFacts);
+                    const boundary = buildKnowledgeBoundary(npc, archiveIndex, divergenceFacts, resolveWitness);
                     if (boundary) extParts.push(boundary);
                 }
                 // Reaction menu (Phase 2 §9.1) — on-stage NPCs only; the engine-scored menu is the
@@ -486,7 +564,8 @@ export function buildWorld(opts: {
                 }
                 const extLine = extParts.length > 0 ? extParts.join(' | ') : '';
                 const fullLine = extLine ? `${coreLine} | ${extLine}` : coreLine;
-                npcSegments.push({ npcId: npc.id, content: fullLine, tokens: countTokens(fullLine) });
+                npcSegments.push(fullLine);
+                npcTiers.push({ core: coreLine, full: fullLine, onStage: onStageSet.size === 0 || onStageSet.has(npc.id) });
             }
 
             // On-stage NPC↔NPC relations (sparse, directed). Routed through the canonical
@@ -510,12 +589,31 @@ export function buildWorld(opts: {
                 : '';
             relationsBlock = relationBlock;
 
-            const npcText = `[ACTIVE NPC CONTEXT]\n${npcSegments.map(s => s.content).join('\n')}\n[END NPC CONTEXT]`;
+            const wrapNpcs = (lines: string[]) => `[ACTIVE NPC CONTEXT]\n${lines.join('\n')}\n[END NPC CONTEXT]`;
+            const npcText = wrapNpcs(npcSegments);
+            const fitNpcs = (budget: number): string => {
+                // Priority: on-stage core lines, mentioned core lines, then upgrade to full
+                // detail in the same order. Kept NPCs stay in their original order.
+                const order = npcTiers.map((_, i) => i).sort((a, b) => Number(npcTiers[b].onStage) - Number(npcTiers[a].onStage));
+                const chosen = new Map<number, string>();
+                const render = () => wrapNpcs([...chosen.entries()].sort((a, b) => a[0] - b[0]).map(([, l]) => l));
+                for (const i of order) {
+                    chosen.set(i, npcTiers[i].core);
+                    if (countTokens(render()) > budget) { chosen.delete(i); break; }
+                }
+                for (const i of order) {
+                    if (!chosen.has(i) || npcTiers[i].full === npcTiers[i].core) continue;
+                    chosen.set(i, npcTiers[i].full);
+                    if (countTokens(render()) > budget) chosen.set(i, npcTiers[i].core);
+                }
+                return chosen.size > 0 ? render() : '';
+            };
             worldBlocks.push({
                 source: 'Active NPCs',
                 content: npcText,
                 tokens: countTokens(npcText),
                 reason: `NPCs detected in context (${activeNPCs.length}, tiered core+extended)`,
+                fit: fitNpcs,
             });
         }
     }
@@ -564,7 +662,8 @@ export function buildWorld(opts: {
                 return `• ${e.text}${whoStr} [#${e.sceneRef}]`;
             });
             const content = `[FACTS KNOWN TO ON-STAGE CHARACTERS]\n${lines.join('\n')}\n[END FACTS KNOWN TO ON-STAGE CHARACTERS]`;
-            worldBlocks.push({ source: 'Scoped Knowledge', content, tokens: countTokens(content), reason: `Per-fact knowledge bounded to present cast (${scoped.length})` });
+            // Over its allowance, the newest facts are kept.
+            worldBlocks.push({ source: 'Scoped Knowledge', content, tokens: countTokens(content), reason: `Per-fact knowledge bounded to present cast (${scoped.length})`, fit: (budget) => fitBlock(content, budget, 'last') });
         }
     }
 
@@ -587,13 +686,24 @@ export function buildWorld(opts: {
     // byte-identical across turns when the on-stage cast changes. Scoped (knownBy-defined)
     // facts are surfaced per-turn in the [FACTS KNOWN TO ON-STAGE CHARACTERS] world block
     // above. Not added to worldBlocks; emitted as its own cached system message by payloadBuilder.
+    //
+    // Context Allocation: the public facts are capped by the Canon Facts allowance (custom),
+    // or by the shared pool (Automatic, today's "reserve facts first"). Over the cap, pinned
+    // facts are kept first, then the newest. The cap does not change from turn to turn, so
+    // the trimmed block stays byte-identical and the prompt cache still holds.
+    const factsCap = allocation?.facts ?? allocation?.pool ?? budgetWorld;
     if (divergenceRegister && divergenceRegister.entries.length > 0) {
-        const regText = renderRegisterForPayload(divergenceRegister, chapters, undefined, undefined, true);
+        const fullText = renderRegisterForPayload(divergenceRegister, chapters, undefined, undefined, true);
+        const regText = fullText ? fitPublicFacts(divergenceRegister, chapters, fullText, factsCap) : '';
+        const fullTokens = fullText ? countTokens(fullText) : 0;
         if (regText) {
             divergenceRegText = regText;
             divergenceTokens = countTokens(regText);
-            collector.addTrace({ source: 'Established Facts', classification: 'world_context', tokens: divergenceTokens, reason: `Campaign canon — public facts (${divergenceRegister.entries.length} entries)`, included: true, position: 'system_cacheable', preview: regText });
+            const trimmedNote = regText !== fullText ? ` — trimmed from ${fullTokens} t to fit the Canon Facts allowance (${factsCap} t); pinned and newest kept` : '';
+            collector.addTrace({ source: 'Established Facts', classification: 'world_context', tokens: divergenceTokens, reason: `Campaign canon — public facts (${divergenceRegister.entries.length} entries)${trimmedNote}`, included: true, position: 'system_cacheable', preview: regText });
             collector.addSection({ label: 'Established Facts', role: 'system', tokens: divergenceTokens, content: regText, classification: 'world_context' });
+        } else if (fullText) {
+            collector.addTrace({ source: 'Established Facts', classification: 'world_context', tokens: fullTokens, reason: `Omitted: no Canon Facts allowance left (${factsCap} t)`, included: false, position: 'system_cacheable' });
         }
     }
 
@@ -601,58 +711,71 @@ export function buildWorld(opts: {
         worldBlocks.push({ source: 'Semantic Facts', content: semanticFactText, tokens: countTokens(semanticFactText), reason: 'Injected verified facts' });
     }
 
-    // --- 4. Budget & Trim World Context (two-phase: NPC floor decoupled) ---
-    // Divergence is emitted as its own (high-priority, cacheable) system message but draws from
-    // the same world allocation, so reserve its tokens up front rather than letting the trimmable
-    // blocks consume the full budget and overrun once divergence is added back in payloadBuilder.
-    //
-    // Phase 2 (877c6eb): the [ACTIVE NPC CONTEXT] block gets a guaranteed `npcBudgetFloor` slice,
-    // decoupled from the world budget so lore/archive pressure can never starve the scene's
-    // actors. The NPC block is trimmed first against its floor; any unused floor flows back to
-    // the general world pool for the remaining blocks. Fixes the packing-order problem where NPCs
-    // (packed mid-stream) could be starved by lore pressure.
-    const npcBlockIndex = worldBlocks.findIndex(b => b.source === 'Active NPCs');
-    const npcBlock = npcBlockIndex >= 0 ? worldBlocks[npcBlockIndex] : null;
+    // --- 4. Fit World Context to the Context Allocation ---
+    // Each block belongs to one allocation row (WORLD_BLOCK_ROW). A row with a custom
+    // allowance spends only that allowance; Automatic rows share one pool, as before:
+    // public facts are charged first (above), then Active NPCs (their floor first, then
+    // the pool), then the remaining blocks in their usual order. A block over what is
+    // left is trimmed to fit — the full scene cut to an excerpt, NPCs reduced to their
+    // core lines, the oldest facts dropped — and is omitted only when nothing useful fits.
+    const custom: Partial<Record<WorldRow, number>> = {
+        npcs: allocation?.npcs,
+        facts: allocation?.facts,
+        recall: allocation?.recall,
+        lore: allocation?.lore,
+    };
+    const remaining: Partial<Record<WorldRow, number>> = {};
+    for (const row of Object.keys(custom) as WorldRow[]) {
+        if (custom[row] !== undefined) remaining[row] = custom[row]!;
+    }
+    let pool = Math.max(0, allocation?.pool ?? budgetWorld);
+    let npcFloorLeft = custom.npcs === undefined ? Math.max(0, allocation?.npcFloor ?? npcBudgetFloor) : 0;
+    if (divergenceTokens > 0) {
+        if (remaining.facts !== undefined) remaining.facts = Math.max(0, remaining.facts - divergenceTokens);
+        else pool = Math.max(0, pool - divergenceTokens);
+    }
+    const allowanceFor = (row: WorldRow) =>
+        remaining[row] !== undefined ? remaining[row]! : pool + (row === 'npcs' ? npcFloorLeft : 0);
+    const charge = (row: WorldRow, tokens: number) => {
+        if (remaining[row] !== undefined) { remaining[row] = Math.max(0, remaining[row]! - tokens); return; }
+        if (row === 'npcs') {
+            const fromFloor = Math.min(npcFloorLeft, tokens);
+            npcFloorLeft -= fromFloor;
+            tokens -= fromFloor;
+        }
+        pool = Math.max(0, pool - tokens);
+    };
 
     let worldContent = '';
     let currentWorldTokens = 0;
-
-    // Phase 1: the NPC block (if present) is admitted against its dedicated floor. Unused floor
-    // flows back to the world pool. If the block exceeds the floor it still gets admitted (NPCs
-    // are the headline of a scene) but the overflow counts against the general world budget.
-    let npcFloorUsed = 0;
-    if (npcBlock) {
-        if (npcBlock.tokens <= npcBudgetFloor) {
-            worldContent = npcBlock.content;
-            currentWorldTokens = npcBlock.tokens;
-            npcFloorUsed = npcBlock.tokens;
-            collector.addTrace({ source: npcBlock.source, classification: 'world_context', tokens: npcBlock.tokens, reason: npcBlock.reason, included: true, position: 'system_dynamic' });
-            collector.addSection({ label: npcBlock.source, role: 'system', tokens: npcBlock.tokens, content: npcBlock.content, classification: 'world_context' });
-        } else {
-            // Block exceeds the floor — admit it whole (NPCs headline the scene) but the overflow
-            // counts against the world budget; the remaining blocks get the residual.
-            worldContent = npcBlock.content;
-            currentWorldTokens = npcBlock.tokens;
-            npcFloorUsed = npcBudgetFloor; // only the floor portion is "decoupled"; overflow is on the world budget
-            collector.addTrace({ source: npcBlock.source, classification: 'world_context', tokens: npcBlock.tokens, reason: `${npcBlock.reason} (exceeded ${npcBudgetFloor}t NPC floor; overflow charged to world budget)`, included: true, position: 'system_dynamic' });
-            collector.addSection({ label: npcBlock.source, role: 'system', tokens: npcBlock.tokens, content: npcBlock.content, classification: 'world_context' });
+    const admit = (block: WorldBlock) => {
+        const row = WORLD_BLOCK_ROW[block.source] ?? 'facts';
+        const allowance = allowanceFor(row);
+        const label = `${WORLD_ROW_LABEL[row]} allowance`;
+        let content = block.content;
+        let tokens = block.tokens;
+        let reason = block.reason;
+        if (tokens > allowance) {
+            content = allowance > 0 ? (block.fit ? block.fit(allowance) : fitBlock(block.content, allowance)) : '';
+            const fittedTokens = content ? countTokens(content) : 0;
+            if (!content || fittedTokens > allowance) {
+                collector.addTrace({ source: block.source, classification: 'world_context', tokens: block.tokens, reason: `Omitted: ${block.tokens} t, ${allowance} t of the ${label} left`, included: false, position: 'system_dynamic' });
+                return;
+            }
+            reason = `${block.reason} — trimmed from ${block.tokens} t to fit the ${label} (${allowance} t)`;
+            tokens = fittedTokens;
         }
-    }
-    // Unused NPC floor flows back to the world pool.
-    const worldPoolAfterNpc = Math.max(0, budgetWorld - divergenceTokens - npcFloorUsed);
+        charge(row, tokens);
+        worldContent += (worldContent ? '\n\n' : '') + content;
+        currentWorldTokens += tokens;
+        collector.addTrace({ source: block.source, classification: 'world_context', tokens, reason, included: true, position: 'system_dynamic' });
+        collector.addSection({ label: block.source, role: 'system', tokens, content, classification: 'world_context' });
+    };
 
-    // Phase 2: trim the remaining blocks against the residual world pool.
+    const npcBlockIndex = worldBlocks.findIndex(b => b.source === 'Active NPCs');
+    if (npcBlockIndex >= 0) admit(worldBlocks[npcBlockIndex]);
     for (let i = 0; i < worldBlocks.length; i++) {
-        if (i === npcBlockIndex) continue; // already admitted
-        const block = worldBlocks[i];
-        if (currentWorldTokens + block.tokens <= worldPoolAfterNpc + npcFloorUsed) {
-            worldContent += (worldContent ? '\n\n' : '') + block.content;
-            currentWorldTokens += block.tokens;
-            collector.addTrace({ source: block.source, classification: 'world_context', tokens: block.tokens, reason: block.reason, included: true, position: 'system_dynamic' });
-            collector.addSection({ label: block.source, role: 'system', tokens: block.tokens, content: block.content, classification: 'world_context' });
-        } else {
-            collector.addTrace({ source: block.source, classification: 'world_context', tokens: block.tokens, reason: `Dropped: Exceeds World budget (${worldPoolAfterNpc + npcFloorUsed} t residual after ${divergenceTokens} t divergence reserve + ${npcFloorUsed} t NPC floor)`, included: false, position: 'system_dynamic' });
-        }
+        if (i !== npcBlockIndex) admit(worldBlocks[i]);
     }
 
     return { worldContent, currentWorldTokens, divergenceContent: divergenceRegText, divergenceTokens, plannerEventTypes, relationsBlock };

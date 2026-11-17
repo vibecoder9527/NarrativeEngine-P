@@ -1,9 +1,9 @@
-import { Loader2, BookCheck, Pin, Replace, UserPlus, MapPin, Image } from 'lucide-react';
+import { Loader2, BookCheck, BookOpen, Pin, Replace, UserPlus, MapPin, Image } from '../icons/narrativeIcons';
 import { useSelectionActions, stripMarkdown } from './useSelectionActions';
 
 /**
  * Floating toolbar over text selected in a message bubble: Lore Check,
- * Pin Memory, Rename, Add NPC, Add Place, Generate Scene Image.
+ * Pin Memory, Rename, Add NPC, Add Location, Generate Scene Image.
  */
 export function SelectionActionsMenu() {
     const {
@@ -16,6 +16,7 @@ export function SelectionActionsMenu() {
         handleRenameSelection,
         handleAddNpc,
         handleAddPlace,
+        handleAddGlossary,
         handleGenerateSceneImage,
     } = useSelectionActions();
 
@@ -24,6 +25,7 @@ export function SelectionActionsMenu() {
     return (
         <div
             ref={selectionMenuRef}
+            data-motion="popover"
             role="toolbar"
             aria-label="Selected text actions"
             className="fixed z-[120] max-w-[calc(100vw-24px)] rounded-md border border-terminal/80 bg-void-darker/95 p-2 shadow-2xl backdrop-blur-md"
@@ -74,7 +76,14 @@ export function SelectionActionsMenu() {
                     onTouchStart={handleAddPlace}
                     className="flex items-center gap-1.5 rounded-sm border border-terminal/60 bg-void-lighter/95 px-2.5 py-1.5 text-[10px] uppercase tracking-wider text-terminal transition-colors hover:border-terminal hover:bg-terminal/15 hover:text-text-primary"
                 >
-                    <MapPin size={13} /> Add Place
+                    <MapPin size={13} /> Add Location
+                </button>
+                <button
+                    onMouseDown={handleAddGlossary}
+                    onTouchStart={handleAddGlossary}
+                    className="flex items-center gap-1.5 rounded-sm border border-terminal/60 bg-void-lighter/95 px-2.5 py-1.5 text-[10px] uppercase tracking-wider text-terminal transition-colors hover:border-terminal hover:bg-terminal/15 hover:text-text-primary"
+                >
+                    <BookOpen size={13} /> Add to Glossary
                 </button>
             </div>
         </div>

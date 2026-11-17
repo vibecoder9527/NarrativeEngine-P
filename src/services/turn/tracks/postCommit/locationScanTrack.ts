@@ -1,6 +1,8 @@
+import { parseStoryMovement } from '../../storyMovement';
+import { resolveLocationHeader } from '../../../locationHeader';
 import { mergeLocationScanLedger, scanLocation } from '../../../locationParser';
 import { backgroundQueue } from '../../../infrastructure/backgroundQueue';
-import { tierAllows } from '../../aiTier';
+import { isBlockEnabled } from '../../blockEnablement';
 import type { PostCommitTrackContext, PostTurnTrack } from '../types';
 import { assertStillActive } from '../guarded';
 
@@ -14,7 +16,7 @@ export const locationScanTrack: PostTurnTrack<PostCommitTrackContext> = {
     callsModel: true,
     shouldRun: (ctx) => ctx.bookkeepingDue
         && ctx.bkAvailable
-        && tierAllows(ctx.facade?.config.aiTier ?? ctx.state.settings.aiTier, 'locationScan'),
+        && isBlockEnabled('locationScan', ctx.facade?.config.aiTier ?? ctx.state.settings.aiTier, ctx.facade?.config.moduleEnabled ?? ctx.state.settings.moduleEnabled),
     async run(ctx) {
         backgroundQueue.push('Location-Scan', async () => {
             if (!assertStillActive(ctx.activeCampaignId, 'Location-Scan')) return;
@@ -35,7 +37,12 @@ export const locationScanTrack: PostTurnTrack<PostCommitTrackContext> = {
             if (after.activeCampaignId !== ctx.activeCampaignId) return;
 
             // A manual/header pointer change made while the LLM was in flight wins.
-            if (after.context.currentPlaceId === baselinePlaceId && (after.context.currentFeature ?? null) === baselineFeature
+            const hasMovementContract = ctx.scanMessages.some(message => message.role === 'assistant' && parseStoryMovement(message.content).present);
+            const latestAssistant = [...ctx.scanMessages].reverse().find(message => message.role === 'assistant');
+            const header = resolveLocationHeader(latestAssistant?.content ?? '', baselineLedger, baselinePlaceId);
+            const matchesHeader = header.kind === 'resolved' && header.placeId === scan.currentPlaceId
+                && header.feature === scan.currentFeature;
+            if (!hasMovementContract && matchesHeader && after.context.currentPlaceId === baselinePlaceId && (after.context.currentFeature ?? null) === baselineFeature
                 && (scan.currentPlaceId !== baselinePlaceId || scan.currentFeature !== baselineFeature)) {
                 ctx.guardedUpdateContext({ currentPlaceId: scan.currentPlaceId, currentFeature: scan.currentFeature });
             }

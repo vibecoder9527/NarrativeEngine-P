@@ -1,3 +1,4 @@
+import { retrievalBudget } from '../payload/contextAllocation';
 import type {
     AiTier,
     ArchiveChapter,
@@ -18,8 +19,10 @@ import type {
     SemanticFact,
     TimelineEvent,
     ThinkingEffort,
+    TravelState,
 } from '../../types';
 import { llmCall, type LLMCallPriority } from '../../utils/llmCall';
+import { applyActiveSlotThinking } from '../../store/slices/slotThinking';
 import { extractJson } from '../infrastructure/jsonExtract';
 import type { TurnCallbacks, TurnState } from './turnOrchestrator';
 import { createReactiveReadHub, disposeCampaignSubscriptions, type ReactiveReadHub, type ReactiveStoreLike } from '../mods/reactiveReads';
@@ -100,8 +103,11 @@ export interface FacadeData {
 
 export interface FacadeConfig {
     readonly aiTier: AiTier | undefined;
+    /** Block View switches (`settings.moduleEnabled`); an explicit entry beats the tier preset. */
+    readonly moduleEnabled: Readonly<Record<string, boolean>> | undefined;
     readonly contextLimit: number;
     readonly archiveRecallDepth: 'lean' | 'standard' | 'deep';
+    readonly sceneRecallBudget: number;
     readonly autoArchiveStaleNPCsTurns: number;
     readonly divergenceScanBudget: number;
     readonly enableArchivePlanner: boolean;
@@ -188,13 +194,21 @@ export interface HostFacadeBuildOptions {
         readonly currentPlaceId: string | null;
         readonly currentFeature: string | null;
         readonly ledger: readonly LocationEntry[];
+        /** WO 6.2 — the active journey state, read from the live `GameContext`. */
+        readonly travel?: TravelState | null;
+        /** WO 6.2 — the in-game day counter, read from the live `GameContext`. */
+        readonly worldDay?: number;
+    readonly travelMode?: GameContext['travelMode'];
+    readonly travelUnit?: GameContext['travelUnit'];
     };
 }
 
 type FacadeSettings = {
     aiTier?: AiTier;
+    moduleEnabled?: Record<string, boolean>;
     contextLimit: number;
     archiveRecallDepth?: 'lean' | 'standard' | 'deep';
+    sceneRecallBudget?: number;
     autoArchiveStaleNPCsTurns?: number;
     divergenceScanBudget?: number;
     enableArchivePlanner?: boolean;
@@ -243,8 +257,10 @@ function cloneAndFreeze<T>(value: T, seen = new WeakMap<object, unknown>()): T {
 function readFacadeSettings(settings: FacadeSettings): FacadeConfig {
     return Object.freeze({
         aiTier: settings.aiTier,
+        moduleEnabled: settings.moduleEnabled ? Object.freeze({ ...settings.moduleEnabled }) : undefined,
         contextLimit: settings.contextLimit,
         archiveRecallDepth: settings.archiveRecallDepth ?? 'standard',
+        sceneRecallBudget: retrievalBudget(settings, 'recall'),
         autoArchiveStaleNPCsTurns: settings.autoArchiveStaleNPCsTurns ?? 0,
         divergenceScanBudget: settings.divergenceScanBudget ?? 0,
         enableArchivePlanner: settings.enableArchivePlanner ?? false,
@@ -277,8 +293,11 @@ function hasConfiguredRole(state: TurnState, role: ModelRole): boolean {
     switch (role) {
         case 'story':
             return Boolean(state.provider || typeof state.getFreshProvider === 'function');
+        // The getter always exists; it returns undefined when the preset has no utility model.
+        // Checking the getter alone made every utility step call (and throw) instead of skipping,
+        // and made agency's utility-then-story fallback unreachable.
         case 'utility':
-            return typeof state.getUtilityEndpoint === 'function';
+            return Boolean(state.getUtilityEndpoint?.());
         case 'auxiliary':
             return Boolean(typeof state.getFreshAuxiliaryProvider === 'function' || typeof state.getFreshProvider === 'function' || state.provider);
         case 'summariser':
@@ -298,9 +317,9 @@ function resolveEndpoint(state: TurnState, role: ModelRole): EndpointConfig | Pr
         case 'utility':
             return state.getUtilityEndpoint?.();
         case 'auxiliary':
-            return state.getFreshAuxiliaryProvider?.() ?? story();
+            return state.getFreshAuxiliaryProvider?.() ?? applyActiveSlotThinking(state.settings, 'auxiliary', story());
         case 'summariser':
-            return state.getRawSummariserProvider?.() ?? story();
+            return state.getRawSummariserProvider?.() ?? applyActiveSlotThinking(state.settings, 'summarizer', story());
         case 'raw-auxiliary':
             return state.getRawAuxiliaryProvider?.();
         case 'raw-summariser':
@@ -407,11 +426,22 @@ export function buildHostFacade(
                 // and a fresh read disagreed. Aligned to the snapshot order
                 // (injected state wins) so a subscriber sees the same value
                 // a fresh `ctx.data.location` read returns.
+                //
+                // WO 6.2 — `travel` and `worldDay` ride the same precedence:
+                // injected state wins, `context` is the fallback. They are
+                // written by the same `updateContext` call that writes
+                // `currentPlaceId`, so the `'location'` invalidation the
+                // `writeAfter(callbacks.updateContext, ['location', ...])`
+                // fires already covers them — no new reactive key.
                 const fresh = options.getLocationState?.();
                 return {
                     currentPlaceId: fresh?.currentPlaceId ?? context.currentPlaceId ?? null,
                     currentFeature: fresh?.currentFeature ?? context.currentFeature ?? null,
                     ledger: live?.locationLedger ?? fresh?.ledger ?? [],
+                    travel: fresh?.travel ?? context.travel ?? null,
+                    worldDay: fresh?.worldDay ?? context.worldDay,
+                    travelMode: fresh?.travelMode ?? context.travelMode,
+                    travelUnit: fresh?.travelUnit ?? context.travelUnit,
                 };
             }
             default: return undefined;

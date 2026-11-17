@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { MapPin, X, ChevronDown, ChevronRight } from 'lucide-react';
+import { MapPin, X, ChevronDown, ChevronRight } from '../icons/narrativeIcons';
 import { useAppStore } from '../../store/useAppStore';
 import type { LocationSuggestion, LocationEntry } from '../../types';
 import { queueLocationEnrichment } from '../../services/locationEnrich';
@@ -53,6 +53,7 @@ export function LocationSuggestionsPanel({ suggestions }: Props) {
             firstSeenScene: sceneId,
             lastSeenScene: sceneId,
             source: 'llm',
+            placementPendingUntil: Number(sceneId) + 300_000,
         };
         // Pre-fill a connection to `connectedTo` when it resolves to an existing entry
         if (sug.connectedTo) {
@@ -80,7 +81,7 @@ export function LocationSuggestionsPanel({ suggestions }: Props) {
                 className="w-full flex items-center gap-2 px-2.5 py-2 text-[10px] uppercase tracking-wider text-ice"
             >
                 {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                Place Suggestions ({suggestions.length})
+                Location Suggestions ({suggestions.length})
             </button>
 
             {expanded && (

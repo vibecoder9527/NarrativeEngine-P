@@ -1,8 +1,9 @@
 import { useState, useMemo } from 'react';
-import { Trash2, Save, Loader2, Sparkles, Users, ScrollText, X, ChevronUp, ChevronDown, Search } from 'lucide-react';
+import { Trash2, Save, Loader2, Sparkles, Users, ScrollText, X, ChevronUp, ChevronDown, Search } from '../icons/narrativeIcons';
 import { NPCPortraitSection } from './NPCPortraitSection';
-import type { NPCEntry, NPCVisualProfile, NPCBehavioralTrigger, DivergenceCategory, HexAxis } from '../../types';
-import { DEFAULT_VISUAL_PROFILE } from '../../types';
+import { ScreenSection } from '../primitives/ScreenSection';
+import { NarratorLimitHint } from './NarratorLimitHint';
+import type { NPCEntry, NPCBehavioralTrigger, DivergenceCategory, HexAxis } from '../../types';
 import { useAppStore } from '../../store/useAppStore';
 import { getEntriesForNpc, CATEGORY_LABELS, EMPTY_REGISTER } from '../../services/campaign-state/divergenceRegister';
 import { TRAIT_NAMES, TRAIT_VOCAB } from '../../services/npc/agency/agencyPools';
@@ -30,12 +31,12 @@ export function NPCEditForm({
     form, setForm, selectedId, isEditing, isAIUpdating, isGeneratingImage,
     onEdit, onSave, onCancel, onDelete, onAIUpdate, onGeneratePortrait, onUploadPortrait, onRemovePortrait,
 }: Props) {
-    const handleVisualProfileChange = (field: keyof NPCVisualProfile, value: string) => {
-        setForm(prev => ({
-            ...prev,
-            visualProfile: { ...(prev.visualProfile || DEFAULT_VISUAL_PROFILE), [field]: value }
-        }));
-    };
+    // Subscribed, not read through `getState()` in the render body: the
+    // Events panel below is built from these two, and an imperative read
+    // registers no dependency, so the list went stale the moment a
+    // divergence entry or a chapter title changed while the form was open.
+    const divergenceRegister = useAppStore(s => s.divergenceRegister ?? EMPTY_REGISTER);
+    const storeChapters = useAppStore(s => s.chapters);
 
     const [traitSearch, setTraitSearch] = useState('');
     const [relationTargetId, setRelationTargetId] = useState('');
@@ -171,6 +172,7 @@ export function NPCEditForm({
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-8 flex-1">
                 {/* Left Form Column */}
                 <div className="space-y-4">
+                    <ScreenSection label="Identity" rightSlot={<span className="text-[9px] text-text-dim/50 normal-case tracking-normal">who they are at a glance</span>} />
                     <div className="flex gap-4">
                         <div className="flex-1">
                             <label className="block text-text-dim text-[10px] uppercase tracking-wider mb-1">Primary Designation</label>
@@ -250,50 +252,7 @@ export function NPCEditForm({
                         />
                     </div>
 
-                    <div className="grid grid-cols-2 gap-4">
-                        <div>
-                            <label className="block text-text-dim text-[10px] uppercase tracking-wider mb-1">Default Disposition</label>
-                            <input
-                                type="text"
-                                value={form.disposition || ''}
-                                onChange={e => setForm({ ...form, disposition: e.target.value })}
-                                disabled={!isEditing}
-                                placeholder="Helpful, Suspicious..."
-                                className="w-full bg-void border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-surface disabled:border-transparent focus:outline-none focus:border-terminal"
-                            />
-                        </div>
-                        <div>
-                            <label className="block text-text-dim text-[10px] uppercase tracking-wider mb-1">Affinity (0-100) <span className="text-text-dim/50 normal-case tracking-normal">— legacy</span></label>
-                            <input
-                                type="number"
-                                min={0}
-                                max={100}
-                                value={form.affinity ?? 50}
-                                onChange={e => setForm({ ...form, affinity: parseInt(e.target.value, 10) || 50 })}
-                                disabled={!isEditing || relationshipMemoryEnabled}
-                                className="w-full bg-void border border-border rounded px-3 py-2 text-sm text-text-primary disabled:opacity-70 disabled:bg-surface disabled:border-transparent focus:outline-none focus:border-terminal"
-                            />
-                            {form.pcRelation !== undefined && (
-                                <p className="text-[9px] text-text-dim/60 mt-1 italic">Superseded by PC Relation ({form.pcRelation >= 0 ? '+' : ''}{form.pcRelation}, {relationBand(form.pcRelation)}). Shown for legacy saves only.</p>
-                            )}
-                        </div>
-                    </div>
-
-                    <div>
-                        <label className="block text-text-dim text-[10px] uppercase tracking-wider mb-1">Core Motive / Goals <span className="text-text-dim/50 normal-case tracking-normal">— legacy</span></label>
-                        <textarea
-                            value={form.goals || ''}
-                            onChange={e => setForm({ ...form, goals: e.target.value })}
-                            disabled={!isEditing}
-                            placeholder="What does this character ultimately want?"
-                            rows={2}
-                            className="w-full bg-void border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-surface disabled:border-transparent resize-none focus:outline-none focus:border-terminal"
-                        />
-                        {((form.wants?.long || '') || (form.wants?.medium?.length ?? 0) > 0) && (
-                            <p className="text-[9px] text-text-dim/60 mt-1 italic">Superseded by Wants (below). Shown for legacy saves only.</p>
-                        )}
-                    </div>
-
+                    <ScreenSection label="Character" rightSlot={<span className="text-[9px] text-text-dim/50 normal-case tracking-normal">what the story AI plays them as</span>} />
                     <div className="bg-void p-4 rounded border border-border">
                         <div className="flex items-center gap-2 text-text-primary font-bold uppercase tracking-widest text-xs mb-4">
                             Character Profile
@@ -309,6 +268,7 @@ export function NPCEditForm({
                                     rows={2}
                                     className="w-full bg-void border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-surface disabled:border-transparent resize-none focus:outline-none focus:border-terminal"
                                 />
+                                <NarratorLimitHint field="personality" length={(form.personality ?? '').length} />
                             </div>
                             <div>
                                 <label className="block text-text-dim text-[10px] uppercase tracking-wider mb-1">Voice &amp; Speech Pattern</label>
@@ -320,6 +280,7 @@ export function NPCEditForm({
                                     rows={2}
                                     className="w-full bg-void border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-surface disabled:border-transparent resize-none focus:outline-none focus:border-terminal"
                                 />
+                                <NarratorLimitHint field="voice" length={(form.voice ?? '').length} />
                             </div>
                             <div>
                                 <label className="block text-text-dim text-[10px] uppercase tracking-wider mb-1">Example Dialogue</label>
@@ -331,7 +292,129 @@ export function NPCEditForm({
                                     rows={2}
                                     className="w-full bg-void border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-surface disabled:border-transparent resize-none focus:outline-none focus:border-terminal"
                                 />
+                                <NarratorLimitHint field="example" length={(form.exampleOutput ?? '').length} />
                             </div>
+                        </div>
+                    </div>
+
+                    {/* ── Wants ─────────────────────────────────────────────────── */}
+                    <div className="bg-void p-4 rounded border border-border space-y-3">
+                        <div className="flex items-center justify-between">
+                            <span className="text-text-primary font-bold uppercase tracking-widest text-xs">Wants</span>
+                            <span className="text-[9px] text-text-dim/50 normal-case tracking-normal">the story AI reads the first short and medium want</span>
+                        </div>
+                        <div>
+                            <div className="flex items-center justify-between mb-1">
+                                <label className="text-amber-400 text-[10px] uppercase tracking-wider">Short-term</label>
+                                {isEditing && (
+                                    <button onClick={() => setForm({ ...form, wants: { short: [...(form.wants?.short || []), ''], medium: form.wants?.medium || [], long: form.wants?.long || '' } })} className="text-[9px] text-terminal hover:text-terminal/80 uppercase tracking-wider">+ Add</button>
+                                )}
+                            </div>
+                            {(form.wants?.short || []).map((w, i) => (
+                                <div key={i} className="flex gap-2 items-center mb-1">
+                                    <input
+                                        type="text"
+                                        value={w}
+                                        onChange={e => {
+                                            const short = [...(form.wants?.short || [])];
+                                            short[i] = e.target.value;
+                                            setForm({ ...form, wants: { short, medium: form.wants?.medium || [], long: form.wants?.long || '' } });
+                                        }}
+                                        disabled={!isEditing}
+                                        placeholder="e.g. rest"
+                                        className="flex-1 bg-surface border border-border rounded px-2 py-1.5 text-[12px] text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-void focus:outline-none focus:border-amber-500"
+                                    />
+                                    {isEditing && <button onClick={() => {
+                                        const short = (form.wants?.short || []).filter((_, idx) => idx !== i);
+                                        setForm({ ...form, wants: { short, medium: form.wants?.medium || [], long: form.wants?.long || '' } });
+                                    }} className="text-danger/60 hover:text-danger p-1 shrink-0"><Trash2 size={11} /></button>}
+                                </div>
+                            ))}
+                        </div>
+                        <div>
+                            <div className="flex items-center justify-between mb-1">
+                                <label className="text-ice text-[10px] uppercase tracking-wider">Medium-term</label>
+                                {isEditing && (
+                                    <button onClick={() => setForm({ ...form, wants: { short: form.wants?.short || [], medium: [...(form.wants?.medium || []), ''], long: form.wants?.long || '' } })} className="text-[9px] text-terminal hover:text-terminal/80 uppercase tracking-wider">+ Add</button>
+                                )}
+                            </div>
+                            {(form.wants?.medium || []).map((w, i) => (
+                                <div key={i} className="flex gap-2 items-center mb-1">
+                                    <input
+                                        type="text"
+                                        value={w}
+                                        onChange={e => {
+                                            const medium = [...(form.wants?.medium || [])];
+                                            medium[i] = e.target.value;
+                                            setForm({ ...form, wants: { short: form.wants?.short || [], medium, long: form.wants?.long || '' } });
+                                        }}
+                                        disabled={!isEditing}
+                                        placeholder="e.g. earn wealth"
+                                        className="flex-1 bg-surface border border-border rounded px-2 py-1.5 text-[12px] text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-void focus:outline-none focus:border-ice"
+                                    />
+                                    {isEditing && <button onClick={() => {
+                                        const medium = (form.wants?.medium || []).filter((_, idx) => idx !== i);
+                                        setForm({ ...form, wants: { short: form.wants?.short || [], medium, long: form.wants?.long || '' } });
+                                    }} className="text-danger/60 hover:text-danger p-1 shrink-0"><Trash2 size={11} /></button>}
+                                </div>
+                            ))}
+                        </div>
+                        <div>
+                            <label className="block text-amber-300 text-[10px] uppercase tracking-wider mb-1">Long-term Goal</label>
+                            <input
+                                type="text"
+                                value={form.wants?.long || ''}
+                                onChange={e => setForm({ ...form, wants: { short: form.wants?.short || [], medium: form.wants?.medium || [], long: e.target.value } })}
+                                disabled={!isEditing}
+                                placeholder="Single overarching life goal"
+                                className="w-full bg-surface border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-void disabled:border-transparent focus:outline-none focus:border-amber-300"
+                            />
+                            <NarratorLimitHint field="goal" length={(form.wants?.long ?? '').length} />
+                        </div>
+                    </div>
+
+                    {/* ── Boundaries ─────────────────────────────────────────────── */}
+                    <div className="bg-void p-4 rounded border border-border space-y-3">
+                        <div className="flex items-center justify-between">
+                            <span className="text-text-primary font-bold uppercase tracking-widest text-xs">Boundaries</span>
+                        </div>
+                        <div>
+                            <div className="flex items-center justify-between mb-1">
+                                <label className="text-danger text-[10px] uppercase tracking-wider">Hard (will never do)</label>
+                                {isEditing && <button onClick={() => addBoundary('hardBoundaries')} className="text-[9px] text-terminal hover:text-terminal/80 uppercase tracking-wider">+ Add</button>}
+                            </div>
+                            {(form.hardBoundaries || []).map((b, i) => (
+                                <div key={i} className="flex gap-2 items-center mb-1">
+                                    <input
+                                        type="text"
+                                        value={b}
+                                        onChange={e => updateBoundary('hardBoundaries', i, e.target.value)}
+                                        disabled={!isEditing}
+                                        placeholder="e.g. Will not betray her sister"
+                                        className="flex-1 bg-surface border border-border rounded px-2 py-1.5 text-[12px] text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-void focus:outline-none focus:border-danger/50"
+                                    />
+                                    {isEditing && <button onClick={() => removeBoundary('hardBoundaries', i)} className="text-danger/60 hover:text-danger p-1 shrink-0"><Trash2 size={11} /></button>}
+                                </div>
+                            ))}
+                        </div>
+                        <div>
+                            <div className="flex items-center justify-between mb-1">
+                                <label className="text-amber-400 text-[10px] uppercase tracking-wider">Soft (dislikes but may tolerate)</label>
+                                {isEditing && <button onClick={() => addBoundary('softBoundaries')} className="text-[9px] text-terminal hover:text-terminal/80 uppercase tracking-wider">+ Add</button>}
+                            </div>
+                            {(form.softBoundaries || []).map((b, i) => (
+                                <div key={i} className="flex gap-2 items-center mb-1">
+                                    <input
+                                        type="text"
+                                        value={b}
+                                        onChange={e => updateBoundary('softBoundaries', i, e.target.value)}
+                                        disabled={!isEditing}
+                                        placeholder="e.g. Dislikes being excluded from plans"
+                                        className="flex-1 bg-surface border border-border rounded px-2 py-1.5 text-[12px] text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-void focus:outline-none focus:border-amber-500/50"
+                                    />
+                                    {isEditing && <button onClick={() => removeBoundary('softBoundaries', i)} className="text-danger/60 hover:text-danger p-1 shrink-0"><Trash2 size={11} /></button>}
+                                </div>
+                            ))}
                         </div>
                     </div>
 
@@ -402,9 +485,13 @@ export function NPCEditForm({
                         </div>
                     </div>
 
-                    {/* ── Drives (legacy) UI hidden — superseded by Wants. The `drives` data still
-                        round-trips through `form`/handleSave; only the editor is removed. ───────── */}
-
+                    {/* ── Engine — state the agency engine owns and tunes in play. Collapsed by
+                        default: edit only to correct it. ───────────────────────────────────── */}
+                    <details className="bg-void/40 rounded border border-border">
+                        <summary className="cursor-pointer select-none px-4 py-2 text-text-dim text-[10px] uppercase tracking-wider hover:text-text-primary">
+                            Engine <span className="normal-case tracking-normal text-text-dim/50">— traits, hexagon, relations, triggers, location; tuned in play</span>
+                        </summary>
+                        <div className="space-y-4 p-4 pt-2">
                     {/* ── Traits (searchable multi-select, max 5) ────────────────── */}
                     <div className="bg-void p-4 rounded border border-border space-y-3">
                         <div className="flex items-center justify-between">
@@ -445,7 +532,7 @@ export function NPCEditForm({
                                     className="w-full bg-surface border border-border rounded pl-7 pr-3 py-1.5 text-[12px] text-text-primary placeholder:text-text-dim/50 focus:outline-none focus:border-terminal"
                                 />
                                 {traitSearch && filteredTraitOptions.length > 0 && (
-                                    <div className="absolute z-20 left-0 right-0 mt-1 bg-void border border-border rounded max-h-32 overflow-y-auto shadow-lg">
+                                    <div data-motion="popover" className="absolute z-20 left-0 right-0 mt-1 bg-void border border-border rounded max-h-32 overflow-y-auto shadow-lg">
                                         {filteredTraitOptions
                                             .filter(t => !(form.traits || []).includes(t))
                                             .slice(0, 10)
@@ -515,106 +602,6 @@ export function NPCEditForm({
                                     </div>
                                 );
                             })}
-                        </div>
-                    </div>
-
-                    {/* ── Wants ─────────────────────────────────────────────────── */}
-                    <div className="bg-void p-4 rounded border border-border space-y-3">
-                        <div className="flex items-center justify-between">
-                            <span className="text-text-primary font-bold uppercase tracking-widest text-xs">Wants</span>
-                        </div>
-                        <div>
-                            <div className="flex items-center justify-between mb-1">
-                                <label className="text-amber-400 text-[10px] uppercase tracking-wider">Short-term</label>
-                                {isEditing && (
-                                    <button onClick={() => setForm({ ...form, wants: { short: [...(form.wants?.short || []), ''], medium: form.wants?.medium || [], long: form.wants?.long || '' } })} className="text-[9px] text-terminal hover:text-terminal/80 uppercase tracking-wider">+ Add</button>
-                                )}
-                            </div>
-                            {(form.wants?.short || []).map((w, i) => (
-                                <div key={i} className="flex gap-2 items-center mb-1">
-                                    <input
-                                        type="text"
-                                        value={w}
-                                        onChange={e => {
-                                            const short = [...(form.wants?.short || [])];
-                                            short[i] = e.target.value;
-                                            setForm({ ...form, wants: { short, medium: form.wants?.medium || [], long: form.wants?.long || '' } });
-                                        }}
-                                        disabled={!isEditing}
-                                        placeholder="e.g. rest"
-                                        className="flex-1 bg-surface border border-border rounded px-2 py-1.5 text-[12px] text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-void focus:outline-none focus:border-amber-500"
-                                    />
-                                    {isEditing && <button onClick={() => {
-                                        const short = (form.wants?.short || []).filter((_, idx) => idx !== i);
-                                        setForm({ ...form, wants: { short, medium: form.wants?.medium || [], long: form.wants?.long || '' } });
-                                    }} className="text-danger/60 hover:text-danger p-1 shrink-0"><Trash2 size={11} /></button>}
-                                </div>
-                            ))}
-                        </div>
-                        <div>
-                            <div className="flex items-center justify-between mb-1">
-                                <label className="text-ice text-[10px] uppercase tracking-wider">Medium-term</label>
-                                {isEditing && (
-                                    <button onClick={() => setForm({ ...form, wants: { short: form.wants?.short || [], medium: [...(form.wants?.medium || []), ''], long: form.wants?.long || '' } })} className="text-[9px] text-terminal hover:text-terminal/80 uppercase tracking-wider">+ Add</button>
-                                )}
-                            </div>
-                            {(form.wants?.medium || []).map((w, i) => (
-                                <div key={i} className="flex gap-2 items-center mb-1">
-                                    <input
-                                        type="text"
-                                        value={w}
-                                        onChange={e => {
-                                            const medium = [...(form.wants?.medium || [])];
-                                            medium[i] = e.target.value;
-                                            setForm({ ...form, wants: { short: form.wants?.short || [], medium, long: form.wants?.long || '' } });
-                                        }}
-                                        disabled={!isEditing}
-                                        placeholder="e.g. earn wealth"
-                                        className="flex-1 bg-surface border border-border rounded px-2 py-1.5 text-[12px] text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-void focus:outline-none focus:border-ice"
-                                    />
-                                    {isEditing && <button onClick={() => {
-                                        const medium = (form.wants?.medium || []).filter((_, idx) => idx !== i);
-                                        setForm({ ...form, wants: { short: form.wants?.short || [], medium, long: form.wants?.long || '' } });
-                                    }} className="text-danger/60 hover:text-danger p-1 shrink-0"><Trash2 size={11} /></button>}
-                                </div>
-                            ))}
-                        </div>
-                        <div>
-                            <label className="block text-amber-300 text-[10px] uppercase tracking-wider mb-1">Long-term Goal</label>
-                            <input
-                                type="text"
-                                value={form.wants?.long || ''}
-                                onChange={e => setForm({ ...form, wants: { short: form.wants?.short || [], medium: form.wants?.medium || [], long: e.target.value } })}
-                                disabled={!isEditing}
-                                placeholder="Single overarching life goal"
-                                className="w-full bg-surface border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-void disabled:border-transparent focus:outline-none focus:border-amber-300"
-                            />
-                        </div>
-                    </div>
-
-                    {/* ── Region / Haunt ──────────────────────────────────────────── */}
-                    <div className="grid grid-cols-2 gap-4">
-                        <div>
-                            <label className="block text-text-dim text-[10px] uppercase tracking-wider mb-1">Region</label>
-                            <input
-                                type="text"
-                                value={form.region || ''}
-                                onChange={e => setForm({ ...form, region: e.target.value })}
-                                disabled={!isEditing}
-                                placeholder="e.g. academy"
-                                className="w-full bg-void border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-surface disabled:border-transparent focus:outline-none focus:border-terminal"
-                            />
-                        </div>
-                        <div>
-                            <label className="block text-text-dim text-[10px] uppercase tracking-wider mb-1">Haunt</label>
-                            <input
-                                type="text"
-                                value={form.haunt || ''}
-                                onChange={e => setForm({ ...form, haunt: e.target.value })}
-                                disabled={!isEditing}
-                                placeholder="e.g. the garden"
-                                className="w-full bg-void border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-surface disabled:border-transparent focus:outline-none focus:border-terminal"
-                            />
                         </div>
                     </div>
 
@@ -803,64 +790,47 @@ export function NPCEditForm({
                         ))}
                     </div>
 
-                    {/* ── Boundaries ─────────────────────────────────────────────── */}
-                    <div className="bg-void p-4 rounded border border-border space-y-3">
-                        <div className="flex items-center justify-between">
-                            <span className="text-text-primary font-bold uppercase tracking-widest text-xs">Boundaries</span>
+                    {/* ── Region / Haunt ──────────────────────────────────────────── */}
+                    <div className="grid grid-cols-2 gap-4">
+                        <div>
+                            <label className="block text-text-dim text-[10px] uppercase tracking-wider mb-1">Region</label>
+                            <input
+                                type="text"
+                                value={form.region || ''}
+                                onChange={e => setForm({ ...form, region: e.target.value })}
+                                disabled={!isEditing}
+                                placeholder="e.g. academy"
+                                className="w-full bg-void border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-surface disabled:border-transparent focus:outline-none focus:border-terminal"
+                            />
                         </div>
                         <div>
-                            <div className="flex items-center justify-between mb-1">
-                                <label className="text-danger text-[10px] uppercase tracking-wider">Hard (will never do)</label>
-                                {isEditing && <button onClick={() => addBoundary('hardBoundaries')} className="text-[9px] text-terminal hover:text-terminal/80 uppercase tracking-wider">+ Add</button>}
-                            </div>
-                            {(form.hardBoundaries || []).map((b, i) => (
-                                <div key={i} className="flex gap-2 items-center mb-1">
-                                    <input
-                                        type="text"
-                                        value={b}
-                                        onChange={e => updateBoundary('hardBoundaries', i, e.target.value)}
-                                        disabled={!isEditing}
-                                        placeholder="e.g. Will not betray her sister"
-                                        className="flex-1 bg-surface border border-border rounded px-2 py-1.5 text-[12px] text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-void focus:outline-none focus:border-danger/50"
-                                    />
-                                    {isEditing && <button onClick={() => removeBoundary('hardBoundaries', i)} className="text-danger/60 hover:text-danger p-1 shrink-0"><Trash2 size={11} /></button>}
-                                </div>
-                            ))}
-                        </div>
-                        <div>
-                            <div className="flex items-center justify-between mb-1">
-                                <label className="text-amber-400 text-[10px] uppercase tracking-wider">Soft (dislikes but may tolerate)</label>
-                                {isEditing && <button onClick={() => addBoundary('softBoundaries')} className="text-[9px] text-terminal hover:text-terminal/80 uppercase tracking-wider">+ Add</button>}
-                            </div>
-                            {(form.softBoundaries || []).map((b, i) => (
-                                <div key={i} className="flex gap-2 items-center mb-1">
-                                    <input
-                                        type="text"
-                                        value={b}
-                                        onChange={e => updateBoundary('softBoundaries', i, e.target.value)}
-                                        disabled={!isEditing}
-                                        placeholder="e.g. Dislikes being excluded from plans"
-                                        className="flex-1 bg-surface border border-border rounded px-2 py-1.5 text-[12px] text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-void focus:outline-none focus:border-amber-500/50"
-                                    />
-                                    {isEditing && <button onClick={() => removeBoundary('softBoundaries', i)} className="text-danger/60 hover:text-danger p-1 shrink-0"><Trash2 size={11} /></button>}
-                                </div>
-                            ))}
+                            <label className="block text-text-dim text-[10px] uppercase tracking-wider mb-1">Haunt</label>
+                            <input
+                                type="text"
+                                value={form.haunt || ''}
+                                onChange={e => setForm({ ...form, haunt: e.target.value })}
+                                disabled={!isEditing}
+                                placeholder="e.g. the garden"
+                                className="w-full bg-void border border-border rounded px-3 py-2 text-sm text-text-primary placeholder:text-text-dim/50 disabled:opacity-70 disabled:bg-surface disabled:border-transparent focus:outline-none focus:border-terminal"
+                            />
                         </div>
                     </div>
+                        </div>
+                    </details>
                 </div>
 
-                {/* Right Form Column (Visual Profile) */}
+                {/* Right Form Column (Look & Portrait) */}
                 <div className="space-y-4">
                     <NPCPortraitSection
                         portrait={form.portrait}
                         name={form.name || ''}
-                        visualProfile={form.visualProfile || DEFAULT_VISUAL_PROFILE}
                         isEditing={isEditing}
                         isGeneratingImage={isGeneratingImage}
                         onGeneratePortrait={onGeneratePortrait}
                         onUploadPortrait={onUploadPortrait}
                         onRemovePortrait={onRemovePortrait}
-                        onVisualProfileChange={handleVisualProfileChange}
+                        artStyle={form.artStyle}
+                        onArtStyleChange={(v) => setForm(prev => ({ ...prev, artStyle: v }))}
                         appearance={form.appearance || ''}
                         onAppearanceChange={(v) => setForm(prev => ({ ...prev, appearance: v }))}
                     />
@@ -869,10 +839,10 @@ export function NPCEditForm({
 
             {/* Established Facts for this NPC */}
             {selectedId && (() => {
-                const reg = useAppStore.getState().divergenceRegister ?? EMPTY_REGISTER;
+                const reg = divergenceRegister;
                 const npcEntries = getEntriesForNpc(reg, selectedId);
                 if (npcEntries.length === 0) return null;
-                const chapters = useAppStore.getState().chapters ?? [];
+                const chapters = storeChapters ?? [];
                 const chapterTitleMap = new Map(chapters.map(c => [c.chapterId, c.title]));
                 const CATEGORY_COLORS: Record<DivergenceCategory, string> = {
                     locations: 'text-blue-400',

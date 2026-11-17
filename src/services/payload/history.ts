@@ -6,6 +6,54 @@ import { renderLodChapters } from './lodRenderer';
 
 const THINK_TAG_REGEX = /<think[\s\S]*?<\/think>\s*/gi;
 
+export const ENGINE_LOG_NAMES: ReadonlySet<string> = new Set(['combat-log', 'combat-result']);
+export const ENGINE_LOG_PREFIX = '[Engine log]\n';
+
+type HistoryKind = 'engine' | 'beat' | 'other';
+
+export function isEngineLogMessage(msg: Pick<ChatMessage, 'role' | 'name'>): boolean {
+    return msg.role === 'system' && !!msg.name && ENGINE_LOG_NAMES.has(msg.name);
+}
+
+function isRenderedEngineLog(msg: OpenAIMessage): msg is OpenAIMessage & { content: string } {
+    return msg.role === 'user' && !msg.name && !msg.tool_calls
+        && typeof msg.content === 'string' && msg.content.startsWith(ENGINE_LOG_PREFIX);
+}
+
+export function detachTrailingEngineLog(fitted: OpenAIMessage[]): { history: OpenAIMessage[]; engineText: string | null } {
+    let end = fitted.length;
+    while (end > 0 && isRenderedEngineLog(fitted[end - 1])) end--;
+    if (end === fitted.length) return { history: fitted, engineText: null };
+    const engineText = fitted.slice(end).map(m => m.content as string).join('\n\n');
+    return { history: fitted.slice(0, end), engineText };
+}
+
+function mergeEngineTurns(messages: OpenAIMessage[], kinds: HistoryKind[]): OpenAIMessage[] {
+    const out: OpenAIMessage[] = [];
+    const outKinds: HistoryKind[] = [];
+    for (let i = 0; i < messages.length; i++) {
+        const cur = messages[i];
+        const kind = kinds[i];
+        const last = out.length - 1;
+        const prev = out[last];
+        const prevKind = outKinds[last];
+        const mergeable = !!prev
+            && prev.role === cur.role
+            && (cur.role === 'user' || cur.role === 'assistant')
+            && (kind !== 'other' || prevKind !== 'other')
+            && !prev.tool_calls && !cur.tool_calls
+            && typeof prev.content === 'string' && typeof cur.content === 'string';
+        if (mergeable) {
+            out[last] = { ...prev, content: `${prev.content}\n\n${cur.content}` };
+            outKinds[last] = prevKind === kind ? kind : 'other';
+            continue;
+        }
+        out.push(cur);
+        outKinds.push(kind);
+    }
+    return out;
+}
+
 export function buildHistory(opts: {
     history: ChatMessage[];
     condensedUpToIndex?: number;
@@ -20,9 +68,15 @@ export function buildHistory(opts: {
      *  condensed portion stays dropped as before — nothing throws. */
     chapters?: ArchiveChapter[];
     archiveIndex?: ArchiveIndexEntry[];
-    onStageNpcIds?: string[];
     lodSummaryChapters?: number;
     lodImportanceBonus?: number;
+    /** Context Allocation: tokens of the prompt not covered by the parameters above
+     *  (retrieved rules, pinned memories, final-message parts, Scene Note, reply reserve). */
+    extraReservedTokens?: number;
+    /** Context Allocation: conversation space the recent messages keep before Older History. */
+    currentSceneMin?: number;
+    /** Context Allocation: custom Older History cap (undefined = half the conversation space). */
+    olderHistoryCap?: number;
 }): OpenAIMessage[] {
     const {
         history,
@@ -36,14 +90,16 @@ export function buildHistory(opts: {
         collector,
         chapters,
         archiveIndex,
-        onStageNpcIds,
         lodSummaryChapters,
         lodImportanceBonus,
+        extraReservedTokens = 0,
+        currentSceneMin,
+        olderHistoryCap,
     } = opts;
 
     // --- 6. Fit History ---
     const userTokens = countTokens(userMessage);
-    const reservedTotal = stableTokens + currentWorldTokens + volatileTokens + userTokens;
+    const reservedTotal = stableTokens + currentWorldTokens + volatileTokens + userTokens + Math.max(0, extraReservedTokens);
     const historyBudget = Math.max(0, limit - reservedTotal - 200); // Small safety margin of 200 tokens
 
     // WO-09: render the condensed portion's sealed chapters through the LOD renderer.
@@ -78,10 +134,12 @@ export function buildHistory(opts: {
     let lodAllocation = 0;
     if (chapters && chapters.length > 0 && condensedUpToIndex !== undefined && condensedUpToIndex >= 0) {
         lodAllocation = Math.min(historyBudget, Math.max(200, Math.floor(historyBudget * 0.5)));
+        if (olderHistoryCap !== undefined) lodAllocation = Math.min(historyBudget, olderHistoryCap);
+        // The recent conversation keeps its minimum; Older History gets what is beyond it.
+        if (currentSceneMin !== undefined) lodAllocation = Math.max(0, Math.min(lodAllocation, historyBudget - currentSceneMin));
         const lodResult = renderLodChapters({
             chapters,
             archiveIndex: archiveIndex ?? [],
-            onStageNpcIds: onStageNpcIds ?? [],
             condensedUpToIndex,
             messages: history,
             // Reserve the envelope cost from the renderer's allocation so the
@@ -113,10 +171,13 @@ export function buildHistory(opts: {
 
     const fitted: OpenAIMessage[] = [];
     const fittedEphemeral: boolean[] = [];
+    const fittedKinds: HistoryKind[] = [];
     let historyUsed = 0;
     for (let i = candidateMessages.length - 1; i >= 0; i--) {
         const msg = candidateMessages[i];
         let content = msg.content ?? null;
+        const engineLog = isEngineLogMessage(msg);
+        if (engineLog && typeof content === 'string') content = `${ENGINE_LOG_PREFIX}${content}`;
         if (msg.role === 'user' && typeof content === 'string') {
             content = content.replace(/\n?\[(?:DICE OUTCOMES:|SURPRISE EVENT:|ENCOUNTER EVENT:|WORLD_EVENT:|LOOT DROP:)[^\]]*\]/g, '');
         }
@@ -128,15 +189,16 @@ export function buildHistory(opts: {
         if (historyUsed + cost > verbatimBudget) break;
 
         const openAIMsg: OpenAIMessage = {
-            role: msg.role as 'system' | 'user' | 'assistant' | 'tool',
+            role: engineLog ? 'user' : msg.role as 'system' | 'user' | 'assistant' | 'tool',
             content
         };
-        if (msg.name) openAIMsg.name = msg.name;
+        if (msg.name && !engineLog) openAIMsg.name = msg.name;
         if (msg.tool_calls) openAIMsg.tool_calls = msg.tool_calls;
         if (msg.tool_call_id) openAIMsg.tool_call_id = msg.tool_call_id;
 
         fitted.unshift(openAIMsg);
         fittedEphemeral.unshift(!!msg.ephemeral);
+        fittedKinds.unshift(engineLog ? 'engine' : msg.combatBeat ? 'beat' : 'other');
         historyUsed += cost;
     }
 
@@ -161,7 +223,12 @@ export function buildHistory(opts: {
     }
 
     // Protect orphaned tools
-    while (fitted.length > 0 && fitted[0].role === 'tool') fitted.shift();
+    while (fitted.length > 0 && fitted[0].role === 'tool') { fitted.shift(); fittedKinds.shift(); }
+    if (fittedKinds.some(k => k !== 'other')) {
+        const merged = mergeEngineTurns(fitted, fittedKinds);
+        fitted.length = 0;
+        fitted.push(...merged);
+    }
 
     // WO-09: capture the verbatim-window shape BEFORE prepending LOD so the
     // Fitted History trace/section below stay semantically unchanged (they

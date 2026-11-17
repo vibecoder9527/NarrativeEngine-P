@@ -5,7 +5,8 @@ import type { LocaleCode } from '../i18n/types';
 export type ApiFormat = 'openai' | 'ollama' | 'claude' | 'gemini' | 'comfyui' | 'openrouter';
 
 /**
- * Native ComfyUI image-generation settings (scene images only). Attached to an
+ * Native ComfyUI image-generation settings (scene images, NPC portraits and location
+ * illustrations — all routed through the server's ComfyUI provider). Attached to an
  * image-role LLMProvider whose apiFormat is 'comfyui'. When customWorkflowJson is
  * blank the server falls back to a built-in basic txt2img graph. The provider's
  * modelName is the checkpoint name substituted into that built-in graph (%model%).
@@ -21,18 +22,38 @@ export type ComfyUiSettings = {
 
 export type AiTier = 'lite' | 'pro' | 'max';
 
+/** Story-column typography (separate from uiScale). See components/chat/readingPrefs.ts. */
+export type ReadingFont = 'serif' | 'sans';
+export type ReadingLeading = 'tight' | 'normal' | 'relaxed';
+export type ReadingWidth = 'narrow' | 'standard' | 'wide' | 'full';
+export type ReadingAlign = 'left' | 'center' | 'right';
+
 export type ThinkingEffort = 'off' | 'low' | 'medium' | 'high' | 'max';
+
+/** Processing tier on hosts that sell one (NanoGPT, OpenRouter). Unset is the host default. */
+export type ServiceTier = 'flex' | 'priority';
+
+/** Preset slots that carry their own thinking level. Image generation has no thinking. */
+export type ThinkingSlot = 'story' | 'summarizer' | 'utility' | 'auxiliary' | 'vision';
 
 export type EndpointConfig = {
     endpoint: string;
     apiKey: string;
     modelName: string;
     apiFormat?: ApiFormat;
+    /** Effective thinking level for a request. On a config returned by the role getters
+     *  (`getActive*Endpoint`) this is the preset slot's level; on a stored provider it is
+     *  the deprecated provider-wide value (see `LLMProvider.thinkingEffort`). */
     thinkingEffort?: ThinkingEffort;
     /** The endpoint's maximum output tokens per response. Optional — unset means unknown,
      * and the thinking reserve stays conservative (see WORKORDER-thinking-token-floor §3.2).
      * This is an OUTPUT ceiling, not a context window; they are different and much different sizes. */
     maxOutputTokens?: number;
+    /** NanoGPT / OpenRouter only: 'flex' is cheaper and slower, 'priority' faster
+     *  and dearer. Ignored on other hosts. */
+    serviceTier?: ServiceTier;
+    /** See `LLMProvider.customBody`. */
+    customBody?: string;
 };
 
 export type SamplingConfig = {
@@ -65,16 +86,44 @@ export type LLMProvider = {
     modelName: string;
     streamingEnabled?: boolean;
     apiFormat?: ApiFormat;
+    /** @deprecated Thinking is set per preset slot (`AIPreset.slotThinking`). Kept so stored
+     *  values survive and seed the story slot on migration; it is still the last fallback
+     *  when a slot has no level of its own. The role getters overwrite it on the copy they return. */
     thinkingEffort?: ThinkingEffort;
     /** The endpoint's maximum output tokens per response. Optional — unset means unknown,
      * and the thinking reserve stays conservative (see WORKORDER-thinking-token-floor §3.2).
      * This is an OUTPUT ceiling, not a context window; they are different and much different sizes. */
     maxOutputTokens?: number;
+    /** Image providers only: the most prompt characters this model accepts. Unset falls
+     *  back to DEFAULT_PORTRAIT_PROMPT_CHARS (services/npc/portraitPrompt.ts). */
+    maxImagePromptChars?: number;
+    /** NanoGPT / OpenRouter only: 'flex' is cheaper and slower, 'priority' faster
+     *  and dearer. Ignored on other hosts. */
+    serviceTier?: ServiceTier;
+    /** JSON object text merged into every chat request body, last (like SillyTavern's
+     *  additional parameters). A `null` value removes that field. Kept as text so a
+     *  half-typed draft survives; text that does not parse to an object is ignored. */
+    customBody?: string;
     /** Present only when apiFormat === 'comfyui'. Native ComfyUI image-generation config. */
     comfyUi?: ComfyUiSettings;
 };
 
+export type InjectionTrigger = 'reply' | 'swipe' | 'continue';
+export type PromptInjection = {
+    id: string;
+    name: string;
+    enabled: boolean;
+    role: 'system' | 'user' | 'assistant';
+    content: string;
+    depth: number;
+    /** Array order breaks ties at the same depth. */
+    triggers: InjectionTrigger[];
+    mode: 'message' | 'prefill' | 'reasoning';
+};
+
 export type AIPreset = {
+    /** Legacy preset injections: retained only for explicit copying into a campaign. */
+    promptInjections?: PromptInjection[];
     id: string;
     name: string;
     // Two-tier (new) — references into settings.providers
@@ -83,6 +132,13 @@ export type AIPreset = {
     utilityAIProviderId?: string;
     auxiliaryAIProviderId?: string;
     imageAIProviderId?: string;
+    /** Vision AI — reads an attached image and writes it back as text (visual profile
+     *  + appearance prose). Optional: unset means the "Read Image" action is unavailable.
+     *  Must point at a multimodal model; see services/vision/describeImage.ts. */
+    visionAIProviderId?: string;
+    /** Thinking level per slot. Unset for a slot means the provider's legacy level.
+     *  A per-call `thinkingEffort` (e.g. `'off'` on short JSON calls) still wins. */
+    slotThinking?: Partial<Record<ThinkingSlot, ThinkingEffort>>;
     sampling?: SamplingConfig;
     // Legacy inline endpoint configs — kept ONLY for one-time migration; ignored after migration runs.
     storyAI?: EndpointConfig;
@@ -106,9 +162,12 @@ export type AppSettings = {
     contextLimit: number;
     debugMode?: boolean;
     theme?: 'light' | 'dark' | 'system';
+    combatEffects?: 'off' | 'subtle' | 'enhanced';
     locale?: LocaleCode;             // UI chrome language. Defaults to the browser language on first run, then never auto-changes. Independent of narration language (Phase 3).
     showReasoning?: boolean;
+    /** @deprecated Unread since 2026-10-05: Deep Archive Search is switched in Block View (`deepScan`). Kept so stored settings load. */
     deepContextSearch?: boolean;
+    /** @deprecated No effect since f03e6c7 (per-turn divergence extraction removed); its toggle was removed 2026-10-07. Kept so stored settings load. */
     autoExtractDivergences?: boolean;
     divergenceTokenBudget?: number;
     divergenceScanBudget?: number;
@@ -117,12 +176,26 @@ export type AppSettings = {
     autoArchiveStaleNPCsTurns?: number;
     rulesBudgetPct?: number;               // fraction of context limit for rules RAG, default 0.10
     autoGenerateRuleKeywords?: boolean;    // default true; false = header+bold extraction only
-    utilityTimeoutSeconds?: number;        // soft deadline for utility AI calls (default 45)
+    storyTimeoutSeconds?: number;          // streaming AI idle deadline, 30-3600 seconds (default 600)
+    /** @deprecated No reader since 6969e90 (utility calls use fixed timeouts, llm/timeouts.ts); its controls were removed 2026-10-07. Kept so stored settings load. */
+    utilityTimeoutSeconds?: number;
     verboseUtilityLogging?: boolean;
+    /** @deprecated Unread since 2026-10-05: the Archive Planner is switched in Block View (`planner`). Kept so stored settings load. */
     enableArchivePlanner?: boolean;
     retrievalAlgorithm?: 'classic' | 'idf-rrf';
+    loreDepth?: 'lean' | 'balanced' | 'deep';  // lore RAG ceiling as a share of contextLimit + relevance-floor leniency; default 'balanced' (services/lore/loreBudget.ts)
+    /** Tokens past scenes may use per turn: any whole number from 500, default 3000, capped at contextLimit when used. See archive-memory/recallBudget.ts. */
+    sceneRecallBudget?: number;
+    /** Context Allocation screen: custom share of `contextLimit` per prompt part, as a percentage
+     *  (0–100). An absent row is Automatic (today's rule). Rules lives in `rulesBudgetPct`.
+     *  See services/payload/contextAllocation.ts. */
+    contextAllocation?: Partial<Record<'currentScene' | 'npcs' | 'recall' | 'facts' | 'lore' | 'state' | 'olderHistory' | 'reply', number>>;
     archiveRecallDepth?: 'lean' | 'standard' | 'deep';  // archive recall ceiling; default 'standard' (desktop). 'lean' = mobile parity (3/4/5)
     matureMode?: boolean;            // default false; gates mature-tier NPC traits/wants (NPC Agency Phase 2)
+    /** WO-C §9.3 (C2) — feature flag for the optional AI adaptation pass on SillyTavern card
+     *  import. Default OFF: when unset/false the import UI offers no AI option and makes no model
+     *  call. When ON, the Review step requires an explicit Living-world / Direct choice. */
+    stImportAdaptation?: boolean;
     /** Project 2 — per-module on/off for prompt contributions (built-ins and mods), keyed by
      *  module id. Global rather than per-campaign by design (see 00_PLAN.md D4): toggling a
      *  module affects every campaign, including saves in progress. An absent key means enabled,
@@ -140,6 +213,18 @@ export type AppSettings = {
     modLoadOrder?: string[];
     aiTier?: AiTier;                 // 'lite' | 'pro' | 'max' — gates which turn stages run (Phase 4)
     uiScale?: number;                // 0.7–1.3, default 1.0 — global UI zoom (ported from mobile settings)
+    /** Story reading area, independent of uiScale (which zooms the whole UI).
+     *  Projected as CSS variables on `.story-journal`; see readingPrefs.ts. */
+    readingFont?: ReadingFont;       // default 'serif'
+    readingSize?: number;            // px, 13–24, default 17
+    readingLeading?: ReadingLeading; // line height 1.4 / 1.55 / 1.75, default 'normal'
+    readingWidth?: ReadingWidth;     // column measure in em of readingSize, default 'standard'
+    readingAlign?: ReadingAlign;     // where the column sits in the story area, default 'center'
+    /** Beta UI: opt-in restyle of the whole app (new palette, type scale and
+     *  chrome density). Projected onto <html data-ui="beta"> by applyBetaUi;
+     *  every rule lives in src/styles/beta.css behind that attribute, so OFF
+     *  is byte-identical to the classic UI. Default false. */
+    betaUi?: boolean;
     embeddingModel?: 'standard' | 'high';  // kept for type parity with mobile; mainApp runs a single server-side embedder, so this is informational only
     indexingSpeed?: 'eco' | 'balanced' | 'aggressive';  // governs lore/rules bulk-embed batch size + throttle; default 'balanced'. Higher = faster import but heavier CPU
     indexingSpeedPrompted?: boolean;       // true once the one-time first-run hardware suggestion has been shown

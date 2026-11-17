@@ -35,6 +35,7 @@ import type {
     NPCEntry,
     PlayerCharacter,
     TimelineEvent,
+    TravelState,
 } from '../../types';
 import type {
     HostFacade,
@@ -175,11 +176,30 @@ export interface ModData {
  * whole-replacement write on the surface has a paired read, and
  * `setLocationLedger` was the exception. `currentPlaceId` / `currentFeature`
  * ride along because they are the ledger's cursor (§4.2).
+ *
+ * WO 6.2 — `travel` and `worldDay` ride along for the same reason
+ * `currentPlaceId` does: they are the cursor's journey state, written by the
+ * same `updateContext` call that writes `currentPlaceId`, and the map mod
+ * needs to read `travel.leg` to draw the party on the right cell. The host owns
+ * these (the travel state machine in `travelState.ts` is the single authority);
+ * the mod only reads them. This is the one seam WO 6.2 cuts onto host travel
+ * state — narrow, read-only, and on the key that already fires on every
+ * `updateContext` (the `'location'` reactive key).
  */
 export interface ModLocation {
     readonly currentPlaceId: string | null;
     readonly currentFeature: string | null;
     readonly ledger: readonly LocationEntry[];
+    /** WO 6.2 — the active journey, or null/undefined when settled. The host
+     *  owns `leg`/`totalLegs`/`worldDay` and when the journey ends; the mod
+     *  reads `travel.leg` to draw the party on the right cell. Read-only. */
+    readonly travel?: TravelState | null;
+    /** WO 6.2 — the in-game day counter. Read-only to the mod. */
+    readonly worldDay?: number;
+    readonly travelMode?: GameContext['travelMode'];
+    /** What one travel leg stands for (days or hours). Written by the map
+     *  through `updateContext`; read back here. Absent = days. */
+    readonly travelUnit?: GameContext['travelUnit'];
 }
 
 /**
@@ -209,7 +229,8 @@ export interface ModWrites {
     archiveNPC(id: string, turn: number, reason: string): void;
     restoreNPC(id: string): void;
     addNpcSuggestions(names: string[], context?: string): void;
-    addMessage(msg: ChatMessage): void;
+    /** Tool messages are the engine's alone; see `modMayAddMessage`. */
+    addMessage(msg: ChatMessage & { role: Exclude<ChatMessage['role'], 'tool'> }): void;
     updatePlayerCharacter(patch: Partial<PlayerCharacter>): void;
     setCharacterSheet(profile: CharacterProfile): void;
     setInventory(items: InventoryItem[]): void;
@@ -440,6 +461,27 @@ export type ModCommitPoint = 'immediate' | 'on-return';
  */
 const OWN_TABLE_PREFIX = 'mod.';
 
+/**
+ * The projection of `TurnCallbacks.getFreshLocationState()` that `data.location`
+ * (§4.2) is derived from. Named so the value form and the getter form below
+ * cannot drift apart.
+ *
+ * WO 6.2 — `travel` and `worldDay` are carried alongside the cursor fields so
+ * the map mod can read the active journey's `leg` to draw the party on the
+ * right cell. They come from the same `GameContext` the cursor fields do.
+ */
+export interface ModLocationStateInput {
+    readonly currentPlaceId: string | null;
+    readonly currentFeature: string | null;
+    readonly ledger: readonly LocationEntry[];
+    /** WO 6.2 — the active journey, or null/undefined when settled. */
+    readonly travel?: TravelState | null;
+    /** WO 6.2 — the in-game day counter. */
+    readonly worldDay?: number;
+    readonly travelMode?: GameContext['travelMode'];
+    readonly travelUnit?: GameContext['travelUnit'];
+}
+
 export interface ModContextBuildOptions {
     /**
      * The mod this context is being built for. The object is per-mod, so table
@@ -464,11 +506,27 @@ export interface ModContextBuildOptions {
      * callbacks in scope; the facade itself does not reach the callbacks, so
      * the derived `data.location` entry (§4.2) needs this passed in.
      */
-    readonly locationState?: {
-        readonly currentPlaceId: string | null;
-        readonly currentFeature: string | null;
-        readonly ledger: readonly LocationEntry[];
-    };
+    readonly locationState?: ModLocationStateInput;
+    /**
+     * Live read of the same state, for callers that outlive the moment the
+     * context was built. `locationState` is a value, so a long-lived native
+     * context captures whatever was true at activate time — and because
+     * `refresh()` rebuilds with the *same* captured value, `data.location`
+     * was the one entry `refresh()` could never actually refresh. A mod that
+     * activated before a campaign opened saw `ledger: []` forever, which is
+     * how the World Map's solver came back with zero anchors while four
+     * locations sat in the ledger.
+     *
+     * Preferred over `locationState` when supplied. `data` stays a frozen
+     * snapshot either way — the getter is read once per build, so the
+     * documented contract ("`ctx.data` is a snapshot; `refresh()` gets you a
+     * new one") is unchanged. It just becomes true of `location` as well.
+     *
+     * The reactive path already reads live (`hostFacade.ts:414`), so this is
+     * also what keeps a `subscribe('location')` value and a fresh
+     * `data.location` read agreeing, per `API.md` §8.6 item 7.
+     */
+    readonly getLocationState?: () => ModLocationStateInput | undefined;
     /**
      * Injectable `refresh()` for tests. Production wires this to the
      * facade's `refresh()` plus a fresh `buildModContext` call, so a native mod
@@ -552,9 +610,11 @@ export function buildModContext(options: ModContextBuildOptions): ModContext {
         version: mod.version,
     });
 
-    const data: ModData = Object.freeze(buildModData(facade, options.locationState));
+    const data: ModData = Object.freeze(
+        buildModData(facade, options.getLocationState?.() ?? options.locationState),
+    );
     const config: ModConfig = Object.freeze({ aiTier: facade.config.aiTier });
-    const write: ModWrites = Object.freeze(buildModWrites(facade));
+    const write: ModWrites = Object.freeze(buildModWrites(facade, mod.id));
     const model: ModModel = Object.freeze({
         call: (role: ModelRole, req: ModelRequest) => facade.model.call(role, req),
         callJson: (role: ModelRole, req: ModelRequest, opts?: { retries?: number }) => facade.model.callJson(role, req, opts),
@@ -655,6 +715,7 @@ export function buildModContext(options: ModContextBuildOptions): ModContext {
         facade: facade.refresh(),
         commitPoint,
          locationState: options.locationState,
+         getLocationState: options.getLocationState,
          loadIndex: options.loadIndex,
          declaredRoles: options.declaredRoles,
      })));
@@ -795,11 +856,7 @@ function projectChapter(chapter: ArchiveChapter): ModChapter {
 
 function buildModData(
     facade: HostFacade,
-    locationState?: {
-        readonly currentPlaceId: string | null;
-        readonly currentFeature: string | null;
-        readonly ledger: readonly LocationEntry[];
-    },
+    locationState?: ModLocationStateInput,
 ): ModData {
     const facadeData = facade.data;
     const context = facadeData.context as GameContext;
@@ -807,6 +864,15 @@ function buildModData(
         currentPlaceId: locationState?.currentPlaceId ?? context.currentPlaceId ?? null,
         currentFeature: locationState?.currentFeature ?? context.currentFeature ?? null,
         ledger: Object.freeze([...(locationState?.ledger ?? [])]),
+        // WO 6.2 — carry the journey state through to the mod. The injected
+        // `locationState` wins (same precedence as the cursor fields above);
+        // the `context` is the fallback. `travel` may be `null` (journey
+        // ended) or `undefined` (never set) — both read as "no journey" to
+        // the mod, so pass them through unchanged rather than normalising.
+        travel: locationState?.travel ?? context.travel ?? null,
+        worldDay: locationState?.worldDay ?? context.worldDay,
+        travelMode: locationState?.travelMode ?? context.travelMode,
+        travelUnit: locationState?.travelUnit ?? context.travelUnit,
     });
     const chapters: readonly ModChapter[] = Object.freeze(
         (facadeData.chapters ?? []).map(projectChapter),
@@ -830,6 +896,17 @@ function buildModData(
 }
 
 /**
+ * Whether a mod may add this message. Mods read tool messages (`role: 'tool'`)
+ * but never write them: the engine pairs every tool result with the call it
+ * answers, and one without its call is dropped from the prompt as an orphan
+ * while still showing in the chat and being saved. Shared by the native write
+ * below and the sandbox journal check, so both tiers refuse the same thing.
+ */
+export function modMayAddMessage(msg: unknown): boolean {
+    return !(typeof msg === 'object' && msg !== null && (msg as { role?: unknown }).role === 'tool');
+}
+
+/**
  * Build the `ModWrites` view from the facade's `FacadeWrites`. Eleven of the
  * facade's twelve writes — `onDirectorBriefPhase` is deliberately absent
  * (`API.md` §5.1). The two renamed writes (`setCharacterProfileData` →
@@ -840,14 +917,19 @@ function buildModData(
  * `addEnemySuggestions` from the facade (deleted with the enemy suggestion
  * track); it was never on `ModWrites`, and the count above reflects that.
  */
-function buildModWrites(facade: HostFacade): ModWrites {
+function buildModWrites(facade: HostFacade, modId: string): ModWrites {
     return {
         updateContext: (patch) => facade.write.updateContext(patch),
         updateNPC: (id, patch) => facade.write.updateNPC(id, patch),
         archiveNPC: (id, turn, reason) => facade.write.archiveNPC(id, turn, reason),
         restoreNPC: (id) => facade.write.restoreNPC(id),
         addNpcSuggestions: (names, context) => facade.write.addNpcSuggestions(names, context),
-        addMessage: (msg) => facade.write.addMessage(msg),
+        addMessage: (msg) => {
+            if (!modMayAddMessage(msg)) {
+                throw new Error(`[mod:${modId}] ctx.write.addMessage cannot add a tool message; only the engine records those`);
+            }
+            facade.write.addMessage(msg);
+        },
         updatePlayerCharacter: (patch) => facade.write.updatePlayerCharacter(patch),
         setCharacterSheet: (profile) => facade.write.setCharacterProfileData(profile),
         setInventory: (items) => facade.write.setInventoryItems(items),

@@ -1,11 +1,18 @@
+import type { PromptInjection } from './llm';
+import type { GlossaryEntry } from './glossary';
 // ─── Game Context / Pipeline / Session Types ─────────────────────────────
 
-import type { InventoryItem, CharacterProfile, CharacterProfileState, InventoryItemCategory, SceneStakes, NPCEntry, NPCVisualProfile } from './character';
+import type { InventoryItem, CharacterProfile, CharacterProfileState, InventoryItemCategory, SceneStakes, NPCEntry } from './character';
 export type { SceneStakes };
 import type { LoreChunk, RuleChunkMeta } from './lore';
 import type { ArcRecord } from './arc';
 export type { ArcRecord };
 import type { LootTree } from './loot';
+import type { GalleryEntry } from './gallery';
+import type { CombatFallen, CombatSettings, CombatSheet, CombatTelemetry, CombatTurnNote, Spellbook } from './combat';
+import { normalizeCombatConfig, normalizeSpellbook } from './combat';
+import type { TravelMode } from '../services/location/travelModes';
+import type { TravelUnit } from '../services/location/travelUnit';
 
 // WO-A rewrite 2 §2: PlayerCharacter is an NPCEntry-shaped record stored at
 // `context.playerCharacter`. It is NOT a row in `npcLedger`. `isPC` is vestigial
@@ -153,7 +160,59 @@ export type NotebookNote = {
     timestamp: number;
 };
 
+/** Active journey. Optional — a campaign that never travels is byte-identical
+ *  to one that does. Set by `depart`, advanced each committed turn, cleared on
+ *  `arrive` or when the fiction names an unrelated place (safety valve).
+ *
+ *  WO 6.1 §2 — multi-hop: a journey may route A→B→C through intermediate places
+ *  when no direct A→C connection exists. `hops` carries the per-hop legs; the
+ *  overall `fromId`/`toId` stay the journey's endpoints so the `[TRAVEL]` block
+ *  names only the destination (WO 6.1 §2: "do not enumerate every intermediate
+ *  place in the prose"). `hopIndex` is the 0-based current hop. Single-hop
+ *  journeys (the original WO 3 case) leave `hops`/`hopIndex` undefined — they
+ *  are byte-identical to pre-6.1 state. */
+export type TravelHop = {
+    durationMinutes?: number;
+    fromId: string;
+    toId: string;
+    transitId: string;
+    /** Legs (≡ days) for this hop, terrain-real when the route came from the
+     *  pathfinder (WO 6.1 §2). */
+    legs: number;
+};
+
+export type TravelState = {
+    fromId: string;
+    toId: string;
+    transitId: string;
+    mode: TravelMode;
+    /** Days (hours, when `unit` is 'hours') already travelled. First press
+     *  reaches checkpoint 1; arrival clears travel when this reaches
+     *  totalLegs. Cumulative across hops. */
+    leg: number;
+    /** Total travel days (or hours), including arrival. There are
+     *  totalLegs - 1 camps. */
+    totalLegs: number;
+    /** 'constrained' = bound, escorted, carried. A forced journey is a normal
+     *  journey with constrained agency — legs still apply. */
+    agency: 'free' | 'constrained';
+    /** What one leg stands for, fixed at departure. Absent = days; set only
+     *  for an hour-scale journey, where each leg is one hour of travel and
+     *  `leg`/`totalLegs` count hours instead of days. */
+    unit?: TravelUnit;
+    /** WO 6.1 §2 — the per-hop breakdown for a multi-hop journey. Absent for a
+     *  single-hop journey (the WO 3 case). When present, `hopIndex` is the
+     *  0-based index of the hop currently being traversed, `transitId` is that
+     *  hop's transit node, and `totalLegs` is the sum of all hops' legs. */
+    hops?: TravelHop[];
+    hopIndex?: number;
+};
+
 export type GameContext = {
+    /** Reader-facing reminders, saved with the campaign; not injected into AI prompts. */
+    glossary?: GlossaryEntry[];
+    /** Campaign-local story prompt modifiers; omitted in older saves. */
+    promptInjections?: PromptInjection[];
     loreRaw: string;
     rulesRaw: string;
     canonState: string;
@@ -207,17 +266,15 @@ export type GameContext = {
     agencyDigest?: string;             // player-visible tick digest, folded into next GM call
     arcDigest?: string;                // Arc Engine: current-rung surface line, folded into next GM call
     arcs?: ArcRecord[];                // Arc Engine (System 2): active + retired arcs for this campaign
-    combatModeActive?: boolean;        // combat master switch (Phase 7 wiring; type-only now)
-    combatConfig?: {                   // combat tuning knobs (Phase 7 wiring; type-only now)
-        mookJitterRange?: number;
-        defaultWeaponDie?: number;
-        recoveryBands?: Record<'healthy' | 'wounded' | 'critical', number>;
-        combatAutoDetect?: boolean;
-        autoEnterThreshold?: number;
-        askThreshold?: number;
-        confirmOnBorderline?: boolean;
-        combatKeywords?: string[];
-    };
+    combatModeActive?: boolean;
+    combatConfig?: CombatSettings;
+    combatSheet?: CombatSheet;
+    spellbook?: Spellbook;
+    combatAftermath?: CombatTurnNote;
+    combatDeclined?: CombatTurnNote;
+    combatSuccession?: CombatTurnNote;
+    combatFallen?: CombatFallen;
+    combatTelemetry?: CombatTelemetry;
     statLabelMap?: Record<string, string>;
     lootTree?: LootTree;
     activeLootProfileId?: string;
@@ -225,16 +282,45 @@ export type GameContext = {
     //    LLM only proposes, player can always override). Lazy migration:
     //    absent on existing campaigns → undefined → "no current place".
     currentPlaceId?: string | null;
+    mapWorldSetting?: { id: string; label: string; guidance: string };
+    mapEncounter?: {
+        key: string; placeId: string | null; worldDay: number; leg: number | null;
+        weather: string; biome: string; quiet: boolean; status: 'available' | 'handled' | 'passed';
+        scene?: string; note?: string; onRoad?: boolean; worldProfile?: string;
+        events: { id: string; source: string; title: string; text: string; action?: string;
+            actor?: { id: string; name: string; role: string; motive: string } }[];
+    };
+
+    /** Map-owned observations, scoped to a specific checkpoint to prevent stale scene facts. */
+    mapDiscoveries?: {
+        placeId: string | null;
+        worldDay?: number;
+        leg: number | null;
+        sites: { id: string; name: string; type: string; description: string; distance: number }[];
+    };
+
     currentFeature?: string | null;   // free-string feature within the current place
     /** In-game day counter, 1-based. Optional: campaigns that never engage with
      * travel or deadlines simply never set it, and every consumer treats
      * `undefined` as "this campaign does not track time". */
     worldDay?: number;
+    travelMinutesToday?: number;
+    /** Remembers the player's last travel-mode choice. Defaults to `'foot'`. */
+    travelMode?: TravelMode;
+    /** What one travel leg stands for — set from the World Map. Absent = days.
+     *  Read at departure and by the travel wording the model sees. */
+    travelUnit?: TravelUnit;
+    /** Active journey, or null/undefined when settled. */
+    travel?: TravelState | null;
     // ── Player Character (WO-A rewrite 2 §2 — D1: PC leaves npcLedger) ──
     // The PC is an NPCEntry-shaped record. `null` = no PC created yet. Persisted
     // as part of the campaign state JSON. Migration (services/character/migratePC.ts)
     // moves any legacy `isPC: true` row from npcLedger into this field on hydrate.
     playerCharacter?: PlayerCharacter | null;
+    /** Image Gallery — player-uploaded images with their vision captions. Scene
+     *  images are NOT stored here: they are derived live from message attachments
+     *  (see services/gallery/galleryIndex.ts). Optional → lazy migration. */
+    galleryUploads?: GalleryEntry[];
     relationshipMemory?: boolean;
     // ── WO-A2 §2.1 — first-send intercept flag. Once the user picks
     // "Proceed anyway" on the no-PC warning modal, this is set true and the
@@ -261,10 +347,10 @@ export type CharacterCreationDraft = {
     questions?: Partial<Record<CreationSlot, string>>;
     /** Slots 1–8 — user answers (free text for 2–8; name for 1). */
     answers?: Partial<Record<CreationSlot, string>>;
-    /** Slot 9 — visual profile (hand-filled form, NOT prose). */
-    visualProfile?: NPCVisualProfile;
-    /** Slot 9 — appearance prose. */
+    /** Slot 9 — appearance prose (the one visual description). */
     appearance?: string;
+    /** Slot 9 — portrait style preset. */
+    artStyle?: string;
     /** §2.6 — 'manual' | 'questionnaire' | 'skip'. Set during the hex step. */
     hexMode?: 'manual' | 'questionnaire' | 'skip';
     /** §2.6 — quiz answers (scenario index → option index), for deriveHexFromAnswers. */
@@ -273,6 +359,8 @@ export type CharacterCreationDraft = {
     clarifyingQuestions?: string[];
     /** §2.7 — user answers to the clarifying questions. */
     clarifyingAnswers?: string[];
+    /** Slots currently holding an untouched AI answer. A player edit removes the slot. */
+    aiRolledSlots?: CreationSlot[];
     /** Wizard step index for resume. */
     step?: number;
 };
@@ -616,5 +704,7 @@ export function migrateLegacyContext(ctx: Partial<GameContext>): GameContext {
     if (!merged.diceSystem) {
         merged.diceSystem = migrateDiceConfig(merged);
     }
+    merged.combatConfig = normalizeCombatConfig(merged.combatConfig);
+    merged.spellbook = normalizeSpellbook(merged.spellbook);
     return merged;
 }
