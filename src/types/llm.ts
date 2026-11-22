@@ -27,6 +27,10 @@ export type ReadingFont = 'serif' | 'sans';
 export type ReadingLeading = 'tight' | 'normal' | 'relaxed';
 export type ReadingWidth = 'narrow' | 'standard' | 'wide' | 'full';
 export type ReadingAlign = 'left' | 'center' | 'right';
+/** Story text colours as #rrggbb. An absent key keeps the theme's own colour. */
+export type StoryTextColors = {
+    text?: string; dialogue?: string; singleQuote?: string; bracket?: string; bold?: string; italic?: string;
+};
 
 export type ThinkingEffort = 'off' | 'low' | 'medium' | 'high' | 'max';
 
@@ -177,6 +181,7 @@ export type AppSettings = {
     rulesBudgetPct?: number;               // fraction of context limit for rules RAG, default 0.10
     autoGenerateRuleKeywords?: boolean;    // default true; false = header+bold extraction only
     storyTimeoutSeconds?: number;          // streaming AI idle deadline, 30-3600 seconds (default 600)
+    sealTimeoutSeconds?: number;           // chapter seal call deadline, 60-3600 seconds (default 480)
     /** @deprecated No reader since 6969e90 (utility calls use fixed timeouts, llm/timeouts.ts); its controls were removed 2026-10-07. Kept so stored settings load. */
     utilityTimeoutSeconds?: number;
     verboseUtilityLogging?: boolean;
@@ -220,6 +225,7 @@ export type AppSettings = {
     readingLeading?: ReadingLeading; // line height 1.4 / 1.55 / 1.75, default 'normal'
     readingWidth?: ReadingWidth;     // column measure in em of readingSize, default 'standard'
     readingAlign?: ReadingAlign;     // where the column sits in the story area, default 'center'
+    storyTextColors?: StoryTextColors; // per-kind story text colours; absent = theme default
     /** Beta UI: opt-in restyle of the whole app (new palette, type scale and
      *  chrome density). Projected onto <html data-ui="beta"> by applyBetaUi;
      *  every rule lives in src/styles/beta.css behind that attribute, so OFF
