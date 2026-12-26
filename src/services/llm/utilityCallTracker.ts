@@ -18,12 +18,23 @@ export type UtilityCallRecord = {
     errorMessage?: string;
     verbose?: Record<string, unknown>;
     sentRequests?: string[];
+    /** Debug mode only, memory only: what came back for sentRequests[i]. */
+    receivedResponses?: (string | undefined)[];
+    /** Non-fatal problems, e.g. a reply cut off at the token cap and retried. Shown in every mode. */
+    warnings?: string[];
     costProvider?: CostProvider;
     cost?: GenerationCost;
     campaignId?: string | null;
 };
 
 const MAX_HISTORY = 50;
+/** Per-response cap so 50 calls of debug output stay small in memory. */
+export const MAX_DEBUG_RESPONSE_CHARS = 200_000;
+
+export function capDebugResponse(text: string): string {
+    if (text.length <= MAX_DEBUG_RESPONSE_CHARS) return text;
+    return `${text.slice(0, MAX_DEBUG_RESPONSE_CHARS)}\n\n[truncated: ${text.length - MAX_DEBUG_RESPONSE_CHARS} more characters]`;
+}
 
 let active: UtilityCallRecord[] = [];
 let history: UtilityCallRecord[] = [];
@@ -43,8 +54,13 @@ function notifyDeadline(id: string) {
 
 export type UtilityCallHandle = {
     id: string;
-    recordRequestBody: (body: string) => void;
+    /** Returns the request's index, or -1 when the call already settled. */
+    recordRequestBody: (body: string) => number;
+    /** Stores what came back for request `index`. Works after the call has settled too. */
+    recordResponseBody: (index: number, body: string) => void;
     recordResponseCost: (payload: unknown) => void;
+    /** Adds a non-fatal warning to the call. Works after the call has settled too. */
+    recordWarning: (message: string) => void;
     /** Resolves when the deadline elapses without an extension. Re-armed by extend(). Never rejects. */
     deadlinePromise: Promise<void>;
     /** Push the deadline forward by ms (default 60000). No-op if already settled. */
@@ -122,11 +138,34 @@ export function startUtilityCall(
             active = active.map(c => c.id === id ? { ...c, cost } : c);
             emit();
         },
+        recordWarning(message) {
+            const withWarning = (c: UtilityCallRecord): UtilityCallRecord =>
+                ({ ...c, warnings: [...(c.warnings ?? []), message] });
+            if (active.some(c => c.id === id)) active = active.map(c => c.id === id ? withWarning(c) : c);
+            else if (history.some(c => c.id === id)) history = history.map(c => c.id === id ? withWarning(c) : c);
+            else return;
+            emit();
+        },
         recordRequestBody(body) {
             const call = active.find(c => c.id === id);
-            if (!call) return;
-            const updated = { ...call, sentRequests: [...(call.sentRequests ?? []), body] };
+            if (!call) return -1;
+            const sentRequests = [...(call.sentRequests ?? []), body];
+            const updated = { ...call, sentRequests };
             active = active.map(c => c.id === id ? updated : c);
+            emit();
+            return sentRequests.length - 1;
+        },
+        recordResponseBody(index, body) {
+            if (index < 0) return;
+            const withResponse = (c: UtilityCallRecord): UtilityCallRecord => {
+                const receivedResponses = [...(c.receivedResponses ?? [])];
+                receivedResponses[index] = capDebugResponse(body);
+                return { ...c, receivedResponses };
+            };
+            // A response body can finish reading after settle() moved the call to history.
+            if (active.some(c => c.id === id)) active = active.map(c => c.id === id ? withResponse(c) : c);
+            else if (history.some(c => c.id === id)) history = history.map(c => c.id === id ? withResponse(c) : c);
+            else return;
             emit();
         },
         extend(ms = 60000) {

@@ -22,6 +22,7 @@
 import type { NPCEntry, PayloadTrace, SwipeVariant, EndpointConfig, ThinkingEffort } from '../../types';
 import { uid } from '../../utils/uid';
 import { buildPayload, sendMessage } from '../chatEngine';
+import { capDebugResponse } from '../llm/utilityCallTracker';
 import { rollEngines, rollDiceFairness, resolveManualRoll } from '../engine/engineRolls';
 import { resolveLootDrop } from '../engine/lootEngine';
 import { buildOneShotDirective } from '../oneshot/oneShotEvents';
@@ -34,6 +35,7 @@ import { extractAndStripSceneStakes } from './sceneStakesTag';
 import { capturePendingTurnSnapshot } from './pendingCommit';
 import { buildWatchdogDossier } from './directorWatchdog';
 import { runDirectorBrief, lastAssistantContent } from './directorBrief';
+import { buildOpenThreads, buildPastMoves, buildStorySoFar, isQuietBrief, npcIdsNamedIn } from './directorScene';
 import { buildTravelFacts } from './travelFacts';
 import type { TurnContext } from './turnContext';
 import type { GatheredContext } from './contextGatherer';
@@ -43,6 +45,7 @@ import { emitCoreEvent, emitCoreEventLazy } from '../mods/events';
 import { runPromptInterceptors } from '../mods/interceptors';
 import { runFactPublishers } from '../mods/facts';
 import { blockTokenCap, isBlockEnabled } from './blockEnablement';
+import { renderHelperInjections } from './promptAddenda';
 import { BUILTIN_IDS, getBuiltinTokenCap } from '../payload/contributions/builtins';
 import { combatNoteRegistryOption } from '../combat/combatTurnNotes';
 import { abilityLimitsOf } from '../combat/abilityProposalArgs';
@@ -336,21 +339,39 @@ export async function runDirectorStage(
             : abortController.signal;
         callbacks.onDirectorBriefPhase?.('running');
         try {
+            const context = locationState?.context ?? facade?.data.context ?? state.context;
+            const messages = facade?.data.messages ?? state.messages;
+            const archiveIndex = facade?.data.archiveIndex ?? state.archiveIndex;
+            // The player character never belongs in the NPC list, even when an older
+            // campaign still keeps their row in the ledger.
+            const pc = context.playerCharacter ?? npcLedger.find(npc => npc.isPC);
+            const npcs = npcLedger.filter(npc => !npc.isPC && npc.id !== pc?.id && npc.name !== pc?.name);
+            const onStage = facade?.data.onStageNpcIds ?? state.onStageNpcIds ?? [];
+            // `historyInput` is the player's own text: engine rolls and injected events
+            // name people who are not in the scene.
+            const sceneNpcIds = [...onStage, ...npcIdsNamedIn(ctx.historyInput, npcs, onStage)];
+            const presentNames = npcs.filter(npc => sceneNpcIds.includes(npc.id)).map(npc => npc.name);
             directorBrief = await runDirectorBrief({
                 provider,
                 dossierText: watchdogDossier.dossierText,
-                lastAssistant: lastAssistantContent(facade?.data.messages ?? state.messages),
+                lastAssistant: lastAssistantContent(messages),
                 userMessage: ctx.finalInput,
-                npcLedger,
-                onStageNpcIds: facade?.data.onStageNpcIds ?? state.onStageNpcIds,
+                npcLedger: npcs,
+                onStageNpcIds: sceneNpcIds,
+                storySoFar: buildStorySoFar(archiveIndex, context.lastSceneStakes, context.arcDigest),
+                openThreads: buildOpenThreads(archiveIndex, facade?.data.chapters ?? state.chapters, presentNames, ctx.historyInput),
+                pastMoves: buildPastMoves(messages),
+                playerCharacter: pc?.name,
+                bold: isBlockEnabled('directorBold', settings.aiTier, settings.moduleEnabled),
                 timeline: facade?.data.timeline ?? state.timeline,
                 ...(worldFacts.length > 0 ? { worldFacts } : {}),
+                addenda: renderHelperInjections('director', (facade?.data.context ?? state.context).promptInjections),
                 campaignId: facade?.data.activeCampaignId ?? state.activeCampaignId,
                 getAuxiliaryProvider: facade ? undefined : state.getFreshAuxiliaryProvider,
                 signal: directorSignal,
                 maxTokens: blockTokenCap(
                     BUILTIN_IDS.directorBrief,
-                    getBuiltinTokenCap(BUILTIN_IDS.directorBrief)?.default ?? 1500,
+                    getBuiltinTokenCap(BUILTIN_IDS.directorBrief)?.default ?? 4096,
                     state.settings.moduleTokens,
                 ),
                 thinking: isBlockEnabled('directorThinking', settings.aiTier, settings.moduleEnabled),
@@ -371,7 +392,8 @@ export async function runDirectorStage(
 
     ctx.worldFacts = worldFacts;
     ctx.watchdogNudge = watchdogNudge;
-    ctx.directorBrief = directorBrief ?? undefined;
+    // "Proceed naturally" asks for nothing, so it must not silence the watchdog note.
+    ctx.directorBrief = directorBrief && !isQuietBrief(directorBrief) ? directorBrief : undefined;
 }
 
 // ── Stage 5b: runPromptInterception ──────────────────────────────────────
@@ -488,6 +510,7 @@ export function buildTurnPayload(
         deepContextSummary: ctx.gathered.deepContextSummary,
         divergenceRegister: state.divergenceRegister,
         chapters: state.chapters,
+        books: state.books,
         onStageNpcIds: state.onStageNpcIds,
         relevantRules: ctx.gathered.relevantRules,
         rulesManifest: ctx.gathered.rulesManifest,
@@ -625,21 +648,27 @@ export async function runGenerationStage(
     const stripLLMSceneHeader = (text: string): string =>
         text.replace(/^Scene\s*#\d+\s*\|?\s*/i, '');
 
+    // Debug mode only. Lives on the message in memory; campaignStore strips debugPayload on save.
     const sentRequests: string[] = [];
+    const receivedResponses: (string | undefined)[] = [];
     const { userMessageId } = ctx;
     const { updateMessageById } = callbacks;
-    const captureRequest = state.settings.debugMode && userMessageId && updateMessageById
-        ? (body: string) => {
-            sentRequests.push(body);
-            updateMessageById(userMessageId, {
-                debugPayload: { sections: ctx.payloadDebugSections, raw: payload, sentRequests: [...sentRequests] },
-            });
-        }
+    const writeDebugPayload = () => updateMessageById?.(userMessageId!, {
+        debugPayload: { sections: ctx.payloadDebugSections, raw: payload, sentRequests: [...sentRequests], receivedResponses: [...receivedResponses] },
+    });
+    const debugCapture = state.settings.debugMode && userMessageId && updateMessageById;
+    const captureRequest = debugCapture
+        ? (body: string) => { sentRequests.push(body); writeDebugPayload(); }
+        : undefined;
+    // sendMessage answers each request before the next one goes out, so the latest request owns it.
+    const captureResponse = debugCapture
+        ? (text: string) => { receivedResponses[sentRequests.length - 1] = capDebugResponse(text); writeDebugPayload(); }
         : undefined;
 
     let accumulatedContent = '';
     const armed = state.armedRoll;
     let abilityProposed = false;
+    let notebookStamped = false;
 
     const executeTurn = async (currentPayload: any[], toolCallCount = 0, apiRetryCount = 0, existingMsgId?: string) => {
         if (abortController.signal.aborted) return;
@@ -697,7 +726,10 @@ export async function runGenerationStage(
                     }
 
                     const engineText = stripLLMSceneHeader(finalText);
-                    const dispatchResult = await toolHandler({ arguments: toolCall.arguments, loreChunks, notebook: state.context.notebook, diceSystem: context.diceSystem, npcLedger: state.npcLedger, abilityLimits: abilityLimitsOf(context), abilityAlreadyProposed: abilityProposed, campaignId: state.activeCampaignId, archiveIndex: state.archiveIndex });
+                    // Read the notebook live: `state.context` is the turn-start copy, so a
+                    // second notebook call in one turn would otherwise drop the first one's edits.
+                    const notebookNow = state.getFreshContext?.().notebook ?? state.context.notebook;
+                    const dispatchResult = await toolHandler({ arguments: toolCall.arguments, loreChunks, notebook: notebookNow, diceSystem: context.diceSystem, npcLedger: state.npcLedger, abilityLimits: abilityLimitsOf(context), abilityAlreadyProposed: abilityProposed, campaignId: state.activeCampaignId, archiveIndex: state.archiveIndex });
                     if (dispatchResult.accumulation === 'overwrite') {
                         accumulatedContent = engineText;
                     } else {
@@ -727,6 +759,12 @@ export async function runGenerationStage(
                         genDeps.pushToolTrace(toolName, toolCall.arguments, dispatchResult.toolResult);
                     }
                     if (dispatchResult.contextPatch) {
+                        // Stamp the pre-turn notebook on the GM message once, so deleting or
+                        // rewinding this turn can take its notes back out (rollbackNotebook).
+                        if (dispatchResult.contextPatch.notebook && !notebookStamped) {
+                            notebookStamped = true;
+                            callbacks.updateLastAssistantMessage({ notebookBefore: (notebookNow ?? []).map(n => ({ ...n })) });
+                        }
                         callbacks.updateContext(dispatchResult.contextPatch);
                     }
                     if (dispatchResult.proposal) {
@@ -806,6 +844,11 @@ export async function runGenerationStage(
                     callbacks.updateLastAssistantMessage({
                         relationshipStances: ctx.gathered.relationshipStances,
                     });
+                }
+                // The Director reads its own last briefs back (`buildPastMoves`) so it can
+                // vary its moves. Like the stances above, this never enters a payload.
+                if (ctx.directorBrief) {
+                    callbacks.updateLastAssistantMessage({ directorBrief: ctx.directorBrief });
                 }
                 // Only store reasoning_content when this is the FIRST (and only) response for this
                 // assistant message — i.e. not a post-tool-call continuation. If accumulatedContent
@@ -968,7 +1011,8 @@ export async function runGenerationStage(
             (state.provider as EndpointConfig).thinkingEffort as ThinkingEffort | undefined,
             'story-generation',
             undefined,
-            captureRequest
+            captureRequest,
+            captureResponse,
         );
     };
 

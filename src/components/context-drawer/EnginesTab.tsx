@@ -5,7 +5,7 @@ import { populateEngineTags } from '../../services/chatEngine';
 import { Toggle } from './Toggle';
 import { CombatSettingsSection } from './CombatSettingsSection';
 import { NPCPressureInspector } from '../NPCPressureInspector';
-import { buildDefaultDiceSystem } from '../../types';
+import { buildDefaultDiceSystem, INVENTORY_ITEM_CATEGORIES } from '../../types';
 import { validateBands } from '../../services/engine/diceTier';
 import { countTokens } from '../../services/infrastructure/tokenizer';
 import {
@@ -371,7 +371,7 @@ export function RelationshipMemorySection({ context, updateContext }: Relationsh
                     Before each reply, NPCs in the scene with a shared history get a short note on how they stand toward the others present.
                 </p>
                 <p className="text-[12px] text-text-dim leading-relaxed">
-                    Cost when on: one background AI call per scene to record memories, plus a short step before writing when someone in the scene has history. Off by default; memories start from the scene you turn it on.
+                    Cost when on: one background AI call per scene to record memories, plus a short step before writing when someone in the scene has history. Important memories from older versions are sorted once, up to 40 per turn, so repeats can be counted instead of listed. Off by default; memories start from the scene you turn it on.
                 </p>
             </div>
         </div>
@@ -833,7 +833,7 @@ function BookkeepingBudgetSection() {
 
     const profile = characterProfileData as CharacterProfile;
     const stub = countTokens(minifyBookkeepingStub(profile, inventoryItems));
-    const full = countTokens(minifySelectedInventory(inventoryItems, ['weapon', 'armor', 'consumable', 'currency', 'key', 'misc', 'equipped']) + '\n' + minifySelectedProfile(profile, ALL_PROFILE_FIELDS));
+    const full = countTokens(minifySelectedInventory(inventoryItems, [...INVENTORY_ITEM_CATEGORIES, 'equipped']) + '\n' + minifySelectedProfile(profile, ALL_PROFILE_FIELDS));
 
     return (
         <div className="space-y-2">

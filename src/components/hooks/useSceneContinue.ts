@@ -254,7 +254,8 @@ export function useSceneContinue(messageId: string | null) {
                     useAppStore.setState({ messages: updated });
                 }
             }
-            toast.error('Continue failed — your reply is unchanged.');
+            const reason = err instanceof Error ? err.message : String(err);
+            toast.error(`Continue failed: ${reason.slice(0, 200)}. Your reply is unchanged.`);
         } finally {
             setContinueLoading(false);
             abortRef.current = null;
@@ -363,6 +364,7 @@ async function buildFallbackPayload(opts: {
             deepContextSummary: gathered.deepContextSummary,
             divergenceRegister: store.divergenceRegister,
             chapters: gathered.relevantRules ? undefined : store.chapters,
+            books: store.books,
             onStageNpcIds: store.onStageNpcIds,
             relevantRules: gathered.relevantRules,
             rulesManifest: gathered.rulesManifest,

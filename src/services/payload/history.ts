@@ -1,8 +1,9 @@
-import type { ChatMessage, GameContext, ArchiveChapter, ArchiveIndexEntry } from '../../types';
+import type { ChatMessage, GameContext, ArchiveBook, ArchiveChapter, ArchiveIndexEntry } from '../../types';
 import type { OpenAIMessage } from '../llm/llmService';
 import { countTokens } from '../infrastructure/tokenizer';
 import type { TraceCollector } from './traceCollector';
 import { renderLodChapters } from './lodRenderer';
+import { MESSAGE_OVERHEAD_TOKENS } from './fitRequest';
 
 const THINK_TAG_REGEX = /<think[\s\S]*?<\/think>\s*/gi;
 
@@ -67,6 +68,8 @@ export function buildHistory(opts: {
     /** WO-09: sealed-chapter LOD inputs. When omitted (old campaigns), the
      *  condensed portion stays dropped as before — nothing throws. */
     chapters?: ArchiveChapter[];
+    /** Books replace their chapters in the LOD recap. */
+    books?: ArchiveBook[];
     archiveIndex?: ArchiveIndexEntry[];
     lodSummaryChapters?: number;
     lodImportanceBonus?: number;
@@ -89,6 +92,7 @@ export function buildHistory(opts: {
         context,
         collector,
         chapters,
+        books,
         archiveIndex,
         lodSummaryChapters,
         lodImportanceBonus,
@@ -139,6 +143,7 @@ export function buildHistory(opts: {
         if (currentSceneMin !== undefined) lodAllocation = Math.max(0, Math.min(lodAllocation, historyBudget - currentSceneMin));
         const lodResult = renderLodChapters({
             chapters,
+            books,
             archiveIndex: archiveIndex ?? [],
             condensedUpToIndex,
             messages: history,
@@ -154,7 +159,7 @@ export function buildHistory(opts: {
             lodContent = `${LOD_ENVELOPE_PREFIX}${lodResult.text}${LOD_ENVELOPE_SUFFIX}`;
             // Count the actual emitted content (envelope + body), not just the body.
             lodTokens = countTokens(lodContent);
-            for (const tier of Object.values(lodResult.tierByChapterId)) {
+            for (const tier of [...Object.values(lodResult.tierByBookId), ...Object.values(lodResult.tierByChapterId)]) {
                 if (tier === 'summary') lodSummaryCount++;
                 else if (tier === 'synopsis') lodSynopsisCount++;
                 else if (tier === 'dropped') lodDroppedCount++;
@@ -173,6 +178,7 @@ export function buildHistory(opts: {
     const fittedEphemeral: boolean[] = [];
     const fittedKinds: HistoryKind[] = [];
     let historyUsed = 0;
+    let overheadUsed = 0;
     for (let i = candidateMessages.length - 1; i >= 0; i--) {
         const msg = candidateMessages[i];
         let content = msg.content ?? null;
@@ -186,7 +192,7 @@ export function buildHistory(opts: {
         }
         const textToEstimate = content || JSON.stringify(msg.tool_calls || '') || '';
         const cost = countTokens(textToEstimate);
-        if (historyUsed + cost > verbatimBudget) break;
+        if (historyUsed + overheadUsed + cost + MESSAGE_OVERHEAD_TOKENS > verbatimBudget) break;
 
         const openAIMsg: OpenAIMessage = {
             role: engineLog ? 'user' : msg.role as 'system' | 'user' | 'assistant' | 'tool',
@@ -200,6 +206,7 @@ export function buildHistory(opts: {
         fittedEphemeral.unshift(!!msg.ephemeral);
         fittedKinds.unshift(engineLog ? 'engine' : msg.combatBeat ? 'beat' : 'other');
         historyUsed += cost;
+        overheadUsed += MESSAGE_OVERHEAD_TOKENS;
     }
 
     let lastToolIdx = -1;

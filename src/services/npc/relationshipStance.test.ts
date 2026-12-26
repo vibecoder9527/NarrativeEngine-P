@@ -2,10 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage, NPCEntry, RelationshipMemoryFault, RelationshipMemoryRecord, RelationshipStanceSlots } from '../../types';
 import { createTraceCollector } from '../payload/traceCollector';
 import { buildHistory } from '../payload/history';
+import { countTokens } from '../infrastructure/tokenizer';
+import { RELATIONSHIP_MEMORY_READING_WEIGHTS } from './relationshipMemoryReading';
 import {
     buildRelationshipStancePrompt,
     clearRelationshipStanceCache,
     computeRelationshipStances,
+    STANCE_REFRESH_TURNS,
     formatRelationshipStanceRecord,
     renderRelationshipStanceBlock,
     type RelationshipStanceInput,
@@ -111,6 +114,77 @@ describe('relationship stance reasoning', () => {
 
         expect(call).toHaveBeenCalledTimes(1);
         expect(secondResult).toBe(firstResult);
+    });
+
+    describe('saved stance expiry', () => {
+        // History as the gather reads it: up to the last GM reply, before this turn's input.
+        function history(turns: number): { id: string; role: string }[] {
+            return Array.from({ length: turns }, (_, turn) => [
+                { id: `u${turn}`, role: 'user' },
+                { id: `g${turn}`, role: 'assistant' },
+            ]).flat();
+        }
+
+        it('reuses the stance on the next turns of the same scene', async () => {
+            const first = input({ messages: history(1) });
+            const call = first.modelCall as ReturnType<typeof vi.fn>;
+            const firstResult = await computeRelationshipStances(first);
+            const nextResult = await computeRelationshipStances({ ...first, messages: history(2) });
+            expect(call).toHaveBeenCalledTimes(1);
+            expect(nextResult).toBe(firstResult);
+        });
+
+        it('makes it again when the same turn is regenerated', async () => {
+            const first = input({ messages: history(3) });
+            const call = first.modelCall as ReturnType<typeof vi.fn>;
+            await computeRelationshipStances(first);
+            await computeRelationshipStances({ ...first, messages: history(3) });
+            expect(call).toHaveBeenCalledTimes(2);
+        });
+
+        it('makes it again after the history is rewound past its turn', async () => {
+            const first = input({ messages: history(3) });
+            const call = first.modelCall as ReturnType<typeof vi.fn>;
+            await computeRelationshipStances(first);
+            await computeRelationshipStances({ ...first, messages: history(2) });
+            expect(call).toHaveBeenCalledTimes(2);
+        });
+
+        it(`makes it again after ${STANCE_REFRESH_TURNS} turns`, async () => {
+            const first = input({ messages: history(1) });
+            const call = first.modelCall as ReturnType<typeof vi.fn>;
+            await computeRelationshipStances(first);
+            await computeRelationshipStances({ ...first, messages: history(STANCE_REFRESH_TURNS) });
+            expect(call).toHaveBeenCalledTimes(1);
+            await computeRelationshipStances({ ...first, messages: history(1 + STANCE_REFRESH_TURNS) });
+            expect(call).toHaveBeenCalledTimes(2);
+        });
+
+        it('makes it again when an on-stage NPC gains a memory', async () => {
+            const first = input({ messages: history(1) });
+            const call = first.modelCall as ReturnType<typeof vi.fn>;
+            await computeRelationshipStances(first);
+            await computeRelationshipStances({
+                ...first,
+                messages: history(2),
+                relationshipMemoriesNpcToMc: [
+                    ...first.relationshipMemoriesNpcToMc,
+                    memory('Mira', '012', 'shared a meal', 'tender', 'passing'),
+                ],
+            });
+            expect(call).toHaveBeenCalledTimes(2);
+        });
+
+        it('shares a pass still in flight, even for the same history', async () => {
+            const first = input({ messages: history(1) });
+            const call = first.modelCall as ReturnType<typeof vi.fn>;
+            const [a, b] = await Promise.all([
+                computeRelationshipStances(first),
+                computeRelationshipStances(first),
+            ]);
+            expect(call).toHaveBeenCalledTimes(1);
+            expect(b).toBe(a);
+        });
     });
 
     it('recomputes after a material scene-key shift', async () => {
@@ -259,6 +333,68 @@ describe('relationship stance reasoning', () => {
         expect(built.prompt).toContain('Edelgard will not, under any circumstance:');
         expect(built.prompt).toContain('EVERY MOMENT Edelgard REMEMBERS OF Byleth');
         expect(built.prompt).toContain('HOW Edelgard HAS ACTUALLY BEHAVED TOWARD Byleth');
+    });
+
+    it('keeps contradictions small on a long history, each memory listed at most once', () => {
+        // Shape of a real report: 67 warm and 52 hostile pinned memories are 3,484 opposing
+        // pairs. Printing every pair sent a 459k-token stance prompt.
+        const series = (count: number, firstScene: number, label: string, mood: RelationshipMemoryRecord['mood'], impact: RelationshipMemoryRecord['impact']) =>
+            Array.from({ length: count }, (_, index) => memory(
+                'Lucy', String(firstScene + index).padStart(3, '0'),
+                `answered him and then went quiet, ${label} ${index}`, mood, impact,
+                `he waited outside her door until she opened it, night ${index}`,
+            ));
+        const built = buildRelationshipStancePrompt(
+            npc('Lucy'), 'Wilk',
+            [
+                ...series(67, 1, 'warm moment', 'tender', 'formative'),
+                ...series(52, 101, 'hostile moment', 'hostile', 'formative'),
+                ...series(30, 201, 'passing moment', 'logistical', 'passing'),
+            ],
+            { currentScene: '240', sceneMood: 'hostile', presentParticipants: ['Lucy', 'Wilk'] },
+            'He closed the door.',
+        );
+
+        expect(countTokens(built.prompt)).toBeLessThan(20_000);
+        expect(built.fullHistory).toHaveLength(149);
+        expect(new Set(built.clashLines).size).toBe(built.clashLines.length);
+        expect(built.clashLines).toHaveLength(RELATIONSHIP_MEMORY_READING_WEIGHTS.clash.stancePairLimit * 2);
+        for (let index = 0; index < built.clashLines.length; index += 2) {
+            const pair = built.clashLines.slice(index, index + 2).join(' ');
+            expect(pair).toContain('warm moment');
+            expect(pair).toContain('hostile moment');
+        }
+    });
+
+    it('sends repeats as one counted line and cites it by the latest scene', async () => {
+        const kisses = Array.from({ length: 34 }, (_, index) => ({
+            ...memory('Mira', String(index + 1).padStart(3, '0'), `outcome ${index + 1}`, 'tender', 'formative', `kissed her ${index + 1}`),
+            kind: 'kiss' as const,
+        }));
+        const call = vi.fn(async (_request: { prompt: string }) => ({
+            content: validModelContent().replace('"in_tension":[]', '"in_tension":["#034"]'),
+        }));
+        const [stance] = await computeRelationshipStances(input({
+            modelCall: call, sceneId: '040', relationshipMemoriesNpcToMc: kisses,
+        }));
+
+        const { prompt } = call.mock.calls[0][0];
+        expect(prompt).toContain('#034 kiss ×34 (scenes 001-034), latest: kissed her 34 — outcome 34 (first time: outcome 1) [tender, formative;');
+        expect(prompt).not.toContain('kissed her 20');
+        expect(stance.topRecords).toHaveLength(1);
+        expect(stance.stance?.inTension[0]).toContain('kiss ×34');
+    });
+
+    it('names the theme of each contradiction in the prompt', () => {
+        const warm = { ...memory('Mira', '010', 'let him in', 'tender'), themes: ['trust' as const] };
+        const hostile = { ...memory('Mira', '011', 'locked the door', 'hostile'), themes: ['trust' as const] };
+        const built = buildRelationshipStancePrompt(
+            npc('Mira'), 'Ari', [warm, hostile],
+            { currentScene: '012', sceneMood: 'hostile', presentParticipants: ['Mira', 'Ari'] },
+            'The room is quiet.',
+        );
+
+        expect(built.prompt).toContain(`Theme: trust\n${built.clashLines[0]}\n${built.clashLines[1]}`);
     });
 
     it('does not interpret $ patterns in substituted text', () => {

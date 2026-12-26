@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { readJson, writeJson, chaptersPath, archiveIndexPath, getNextSceneNumber, createDefaultChapter } from '../lib/fileStore.js';
+import { readJson, writeJson, chaptersPath, booksPath, archiveIndexPath, getNextSceneNumber, createDefaultChapter } from '../lib/fileStore.js';
 import { withCampaignLock } from '../lib/writeLock.js';
 import { wrapAsync } from '../lib/asyncHandler.js';
 import {
@@ -26,6 +26,12 @@ function readHydratedChapters(campaignId) {
     return chapters;
 }
 
+/** `chapters` with each one's `sceneCount` and `sceneIds` matched to its range. */
+function syncChapterScenes(campaignId, chapters) {
+    const sceneNums = sceneNumbersFromIndex(readJson(archiveIndexPath(campaignId), []));
+    return hydrateChapters(chapters, sceneNums).chapters;
+}
+
 export function createChaptersRouter() {
     const router = Router();
 
@@ -43,6 +49,23 @@ export function createChaptersRouter() {
         }
         await withCampaignLock(req.params.id, () => {
             writeJson(chaptersPath(req.params.id), req.body);
+        });
+        res.json(req.body);
+    }));
+
+    // Books: the level above chapters. Stored as written; the client checks them
+    // against the chapters on read (bookEngine.reconcileBooks), the same as mobile.
+    router.get('/api/campaigns/:id/archive/books', wrapAsync((req, res) => {
+        const books = readJson(booksPath(req.params.id), []);
+        res.json(Array.isArray(books) ? books : []);
+    }));
+
+    router.put('/api/campaigns/:id/archive/books', wrapAsync(async (req, res) => {
+        if (!Array.isArray(req.body)) {
+            return res.status(400).json({ error: 'Expected an array of books' });
+        }
+        await withCampaignLock(req.params.id, () => {
+            writeJson(booksPath(req.params.id), req.body);
         });
         res.json(req.body);
     }));
@@ -246,8 +269,11 @@ export function createChaptersRouter() {
             // Remove the two old ones, insert the merged one
             existing.splice(firstIdx, 2, merged);
 
-            writeJson(cp, existing);
-            return { status: 200, body: merged };
+            // Counts and scene lists from the scenes that exist: the merged chapter
+            // otherwise keeps only the first chapter's `sceneIds`.
+            const synced = syncChapterScenes(req.params.id, existing);
+            writeJson(cp, synced);
+            return { status: 200, body: synced[firstIdx] };
         });
 
         res.status(result.status).json(result.body);
@@ -292,8 +318,10 @@ export function createChaptersRouter() {
             // Replace original with the two new halves
             existing.splice(idx, 1, chapterA, chapterB);
 
-            writeJson(cp, existing);
-            return { status: 200, body: { chapterA, chapterB } };
+            // Each half otherwise keeps the whole chapter's `sceneIds`.
+            const synced = syncChapterScenes(req.params.id, existing);
+            writeJson(cp, synced);
+            return { status: 200, body: { chapterA: synced[idx], chapterB: synced[idx + 1] } };
         });
 
         res.status(result.status).json(result.body);

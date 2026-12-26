@@ -46,7 +46,7 @@ export const READING_ALIGNS: { value: ReadingAlign; label: string }[] = [
 const MESSAGE_RAIL_GUTTER_PX = 44;
 
 export const READING_SIZE_MIN = 13;
-export const READING_SIZE_MAX = 24;
+export const READING_SIZE_MAX = 36;
 
 export const READING_DEFAULTS = {
     readingFont: 'serif' as ReadingFont,
@@ -92,6 +92,7 @@ export const STORY_TEXT_KINDS: { key: keyof StoryTextColors; label: string; mark
     { key: 'bracket', label: 'Brackets', marks: '[…]', cssVar: '--story-bracket-color' },
     { key: 'bold', label: 'Bold', marks: '**…**', cssVar: '--story-bold-color' },
     { key: 'italic', label: 'Italic', marks: '*…*', cssVar: '--story-italic-color' },
+    { key: 'name', label: 'Names', marks: '', cssVar: '--story-name-color' },
 ];
 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;

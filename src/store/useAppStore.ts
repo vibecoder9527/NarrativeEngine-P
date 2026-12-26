@@ -7,6 +7,8 @@ import { createUISlice, type UISlice } from './slices/uiSlice';
 import { createMapSlice, type MapSlice } from './slices/mapSlice';
 import { createWorldLoreSlice, type WorldLoreSlice } from './slices/worldLoreSlice';
 import { createCombatSlice, type CombatSlice } from './slices/combatSlice';
+import { setPromptOverrideSource } from '../services/prompts/promptRegistry';
+import { setStepRouteSource } from '../services/llm/stepRouting';
 
 // Re-export DEFAULT_* constants for backward compatibility
 export {
@@ -35,3 +37,13 @@ export const useAppStore = create<AppState>()((...a) => ({
     ...createWorldLoreSlice(...a),
     ...createCombatSlice(...a),
 }));
+
+// Prompt Modification: built-in prompts read the active campaign's overrides.
+setPromptOverrideSource(() => useAppStore.getState().context?.promptOverrides);
+
+// Per-step model routing: a preset can send any AI step to another slot.
+setStepRouteSource((label) => {
+    const s = useAppStore.getState();
+    const slot = s.getActivePreset()?.stepRoutes?.[label];
+    return slot ? s.getActiveSlotEndpoint(slot) : undefined;
+});

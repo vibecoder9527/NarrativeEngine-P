@@ -152,7 +152,8 @@ mainApp/
 │   │   │   ├── swipeGeneration.ts # Lazy swipes 2-5 from cached payload
 │   │   │   ├── tagGeneration.ts   # AI tag populate for engine fields
 │   │   │   ├── gatherProgress.ts # useSyncExternalStore stage indicator
-│   │   │   ├── directorBrief.ts   # 448 lines — Director Brief LLM call + per-(campaignId,userMessage) cache
+│   │   │   ├── directorBrief.ts   # 448 lines — Director Brief LLM call + per-turn cache
+│   │   │   ├── directorScene.ts   # what the Director reads: scene rhythm, open threads, past moves
 │   │   │   ├── directorWatchdog.ts # 342 lines — deterministic off-screen NPC dossier
 │   │   │   ├── travelState.ts     # 396 lines — pure travel state machine (depart/advance/arrive/halt/jump)
 │   │   │   ├── travelPress.ts     # One press = one day = one checkpoint message
@@ -330,7 +331,7 @@ mainApp/
 ├── build-server.mjs               # esbuild server → server.bundle.cjs for Electron ASAR
 ├── data/                           # (gitignored) campaigns/, backups/, embeddings.db, settings.json, apikeys.vault, caches
 ├── index.html                      # Vite entry (root div, /src/main.tsx)
-├── package.json                    # narrative-engine v2.3.4, type:module, 18 deps + 25 devDeps
+├── package.json                    # narrative-engine v2.5.6, type:module, 18 deps + 25 devDeps
 ├── vite.config.ts                  # Vite 8 + React + Tailwind 4 plugins; /api + /assets proxy → :3001; base './'
 ├── vitest.config.ts                # jsdom + setupFiles; includes src/** + server/__tests__/** (engine has own config)
 ├── playwright.config.ts            # e2e/: headless Chromium, baseURL :5173, webServer npm run dev

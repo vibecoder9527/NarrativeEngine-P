@@ -6,7 +6,7 @@ import { wrapAsync } from '../lib/asyncHandler.js';
  * Blank every `apiKey` string anywhere in the payload before it reaches disk.
  *
  * settings.json is plaintext. Keys belong in the browser (encrypted in
- * IndexedDB) and in the vault, never here. This used to blank only the three
+ * IndexedDB), never here. This used to blank only the three
  * legacy per-preset sections, so every key on the newer `settings.providers[]`
  * model was written to disk in the clear. Walking the whole object means a
  * future settings shape cannot reopen the hole.
@@ -37,8 +37,9 @@ function blankApiKeys(node) {
  *   embeddingModelKey                — the player's embedding model, changed only
  *                                      through /api/embedding/model so the switch
  *                                      can download first and then re-index.
+ *   embeddingCustomModels            — models added from Hugging Face (embedder.js)
  */
-export const SERVER_OWNED_SETTING_KEYS = Object.freeze(['embeddingDims', 'embeddingModelId', 'embeddingModelKey']);
+export const SERVER_OWNED_SETTING_KEYS = Object.freeze(['embeddingDims', 'embeddingModelId', 'embeddingModelKey', 'embeddingCustomModels']);
 
 /** `incoming` with the server-owned keys taken from `existing`, never from the client. */
 export function keepServerOwnedSettings(existing, incoming) {

@@ -6,6 +6,7 @@ import type { AIPreset, SamplingConfig, ThinkingEffort, ThinkingSlot } from '../
 import { THINKING_EFFORTS, migratePresetSlotThinking } from '../../store/slices/slotThinking';
 import { uid } from '../../utils/uid';
 import { SamplingPanel } from '../SamplingPanel';
+import { StepRoutingPanel } from './StepRoutingPanel';
 
 /** Compact Off…Max picker for one preset slot's thinking level. */
 function SlotThinkingPicker({ preset, slot, onChange }: {
@@ -41,8 +42,9 @@ function SlotThinkingPicker({ preset, slot, onChange }: {
 }
 
 export function PresetsTab() {
-  const { settings, addPreset, updatePreset, removePreset } = useAppStore(useShallow(s => ({
+  const { settings, updateSettings, addPreset, updatePreset, removePreset } = useAppStore(useShallow(s => ({
       settings: s.settings,
+      updateSettings: s.updateSettings,
       addPreset: s.addPreset,
       updatePreset: s.updatePreset,
       removePreset: s.removePreset,
@@ -248,7 +250,70 @@ export function PresetsTab() {
               </select>
               <SlotThinkingPicker preset={activePreset} slot="auxiliary" onChange={(slotThinking) => updatePreset(activePreset.id, { slotThinking })} />
             </div>
+
+            {([1, 2] as const).map(n => {
+              const idKey = n === 1 ? 'customAI1ProviderId' : 'customAI2ProviderId';
+              const nameKey = n === 1 ? 'customAI1Name' : 'customAI2Name';
+              return (
+                <div key={n}>
+                  <div className="flex items-center gap-2 mb-1">
+                    <label className="text-[10px] text-text-dim uppercase tracking-wider shrink-0">Custom slot {n}</label>
+                    <input
+                      value={activePreset[nameKey] ?? ''}
+                      onChange={(e) => updatePreset(activePreset.id, { [nameKey]: e.target.value })}
+                      placeholder="Name (optional)"
+                      maxLength={40}
+                      className="flex-1 min-w-0 bg-void border-b border-border px-1 text-[10px] text-text-primary focus:border-terminal focus:outline-none"
+                    />
+                  </div>
+                  <select
+                    value={activePreset[idKey] || ''}
+                    data-testid={`custom-slot-${n}`}
+                    onChange={(e) => updatePreset(activePreset.id, { [idKey]: e.target.value })}
+                    className="w-full bg-surface border border-border px-3 py-2 text-sm text-text-primary focus:border-terminal focus:outline-none appearance-none"
+                  >
+                    <option value="">None</option>
+                    {settings.providers.map(p => (
+                      <option key={p.id} value={p.id}>{p.label || p.modelName || p.endpoint}</option>
+                    ))}
+                  </select>
+                  <SlotThinkingPicker preset={activePreset} slot={n === 1 ? 'custom1' : 'custom2'} onChange={(slotThinking) => updatePreset(activePreset.id, { slotThinking })} />
+                  <p className="mt-1 text-[10px] text-text-dim">Runs only the steps you send to it in Step routing below.</p>
+                </div>
+              );
+            })}
+
+            <div>
+              <label className="block text-[10px] text-text-dim uppercase tracking-wider mb-1">Background Jobs After Each Turn</label>
+              <div data-ui="seg" data-testid="background-model" className="flex border border-border overflow-hidden rounded">
+                {([['story', 'Story AI'], ['cheaper', 'Utility / Summarizer']] as const).map(([value, label]) => {
+                  const on = (settings.backgroundModel ?? 'story') === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      aria-pressed={on}
+                      onClick={() => updateSettings({ backgroundModel: value })}
+                      className={`flex-1 px-2 py-1.5 text-[10px] uppercase tracking-wider transition-colors focus:outline-none ${on ? 'bg-terminal text-void font-bold' : 'text-text-dim hover:text-text-primary'}`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-1 text-[10px] text-text-dim">
+                Scene importance, event notes, witness notes, NPC name checks and chapter summaries.
+                Utility / Summarizer is cheaper and faster, and falls back to Story AI when neither is set.
+                Applies to every preset. A step given its own slot in Step routing ignores this.
+              </p>
+            </div>
           </div>
+
+          <StepRoutingPanel
+            preset={activePreset}
+            providers={settings.providers}
+            onUpdate={(patch) => updatePreset(activePreset.id, patch)}
+          />
 
           <SamplingPanel
             preset={activePreset}

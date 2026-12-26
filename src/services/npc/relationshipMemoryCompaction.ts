@@ -1,6 +1,8 @@
-import type { RelationshipMemoryMood, RelationshipMemoryRecord } from '../../types';
+import type { RelationshipMemoryMood, RelationshipMemoryRecord, RelationshipMemoryTheme } from '../../types';
+import { isMemoryKind } from '../archive-memory/relationshipMemoryKinds';
 import {
     isTruncatable,
+    memorySide,
     orderForTruncation,
     RELATIONSHIP_MEMORY_READING_WEIGHTS,
 } from './relationshipMemoryReading';
@@ -63,12 +65,22 @@ function eraMood(records: readonly RelationshipMemoryRecord[]): RelationshipMemo
     return dominant;
 }
 
-function eraImpact(records: readonly RelationshipMemoryRecord[]): RelationshipMemoryRecord['impact'] {
+function strongestImpact(records: readonly RelationshipMemoryRecord[]): RelationshipMemoryRecord['impact'] {
     return records.reduce<RelationshipMemoryRecord['impact']>((strongest, record) => {
         return IMPACT_ORDER.indexOf(record.impact) > IMPACT_ORDER.indexOf(strongest)
             ? record.impact
             : strongest;
     }, 'passing');
+}
+
+/** The two commonest themes of the folded memories; unsorted when none of them says. */
+function commonThemes(records: readonly RelationshipMemoryRecord[]): RelationshipMemoryTheme[] | undefined {
+    const counts = new Map<RelationshipMemoryTheme, number>();
+    for (const theme of records.flatMap(record => record.themes ?? [])) {
+        counts.set(theme, (counts.get(theme) ?? 0) + 1);
+    }
+    if (counts.size === 0) return records.every(record => record.themes) ? [] : undefined;
+    return [...counts].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([theme]) => theme);
 }
 
 function eventText(record: RelationshipMemoryRecord): string {
@@ -89,21 +101,67 @@ function buildEraLine(dropped: readonly RelationshipMemoryRecord[]): Relationshi
         RELATIONSHIP_MEMORY_READING_WEIGHTS.truncation.eraEventSnippetLimit,
     );
     const range = `${first.sceneId}-${last.sceneId}`;
+    const themes = commonThemes(dropped);
     const eraId = `era:${first.subject}:${first.target}:${range}`;
     return {
         sceneId: `era:${range}`,
         subject: first.subject,
         target: first.target,
         mood: eraMood(dropped),
-        impact: eraImpact(dropped),
+        impact: strongestImpact(dropped),
         event: snippets.length > 0
             ? `Earlier history — ${snippets.join('; ')}`
             : 'Earlier history',
         outcome: `${dropped.length} records folded`,
+        ...(themes ? { themes } : {}),
         source: 'era',
         eraId,
         absorbedCount: dropped.length,
     };
+}
+
+/** One line for a kind of moment that keeps happening: the latest time, the first, and the count. */
+function buildRepeatLine(repeats: readonly RelationshipMemoryRecord[]): RelationshipMemoryRecord {
+    const first = repeats[0];
+    const latest = repeats[repeats.length - 1];
+    const themes = commonThemes(repeats);
+    // No `#` before these scenes: the model cites what follows one, and only the latest is citable.
+    const scenes = first.sceneId === latest.sceneId ? `scene ${first.sceneId}` : `scenes ${first.sceneId}-${latest.sceneId}`;
+    const { carriedNote: _carriedNote, themes: _themes, ...base } = latest;
+    return {
+        ...base,
+        impact: strongestImpact(repeats),
+        event: `${latest.kind} ×${repeats.length} (${scenes})${latest.event ? `, latest: ${latest.event}` : ''}`,
+        outcome: `${latest.outcome} (first time: ${first.outcome})`,
+        ...(themes ? { themes } : {}),
+        absorbedCount: repeats.length,
+    };
+}
+
+/**
+ * Merge repeats of one kind of moment into a single counted line, per relationship and per side,
+ * so a warm habit never swallows the hostile exceptions. Carried and hand-written memories are
+ * never merged. For reads only: the stored records are untouched.
+ */
+export function mergeRepeatedMemories(records: readonly RelationshipMemoryRecord[]): RelationshipMemoryRecord[] {
+    const groups = new Map<string, RelationshipMemoryRecord[]>();
+    for (const record of records) {
+        if (!isMemoryKind(record.kind) || record.source !== 'recorded' || record.impact === 'carried') continue;
+        const key = [record.subject, record.target, memorySide(record), record.kind].join('|');
+        const group = groups.get(key);
+        if (group) group.push(record);
+        else groups.set(key, [record]);
+    }
+
+    const absorbed = new Set<RelationshipMemoryRecord>();
+    const lineFor = new Map<RelationshipMemoryRecord, RelationshipMemoryRecord>();
+    for (const group of groups.values()) {
+        if (group.length < RELATIONSHIP_MEMORY_READING_WEIGHTS.repeat.count) continue;
+        const inOrder = [...group].sort((a, b) => sceneNumber(a.sceneId) - sceneNumber(b.sceneId));
+        for (const record of inOrder) absorbed.add(record);
+        lineFor.set(inOrder[inOrder.length - 1], buildRepeatLine(inOrder));
+    }
+    return records.flatMap(record => lineFor.get(record) ?? (absorbed.has(record) ? [] : [record]));
 }
 
 /**

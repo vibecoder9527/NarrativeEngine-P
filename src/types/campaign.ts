@@ -2,6 +2,7 @@
 
 import type { SceneStakes } from './character';
 import type { SceneImageAttachment } from './sceneImage';
+import type { NotebookNote } from './gamecontext';
 
 /** Swipe Generation v1 — a single generated variant of the latest GM reply.
  *  Lives on the latest assistant ChatMessage.swipeSet while the turn is
@@ -69,8 +70,14 @@ export type ChatMessage = {
     attachments?: SceneImageAttachment[];
     /** WO-3 — computed for the Cognitive Process panel only; never assembled into a payload. */
     relationshipStances?: RelationshipStance[];
+    /** The Writer Brief this reply was written under. Read back by the Director to vary its moves. */
+    directorBrief?: string;
     combatBeat?: { sessionId: string; fromSeq: number; toSeq: number; block?: string; directive?: string; failed?: boolean };
     combatParley?: { sessionId: string; attemptId: string; part: 'line' | 'reply' };
+    /** The scene notebook as it was before this GM turn edited it. Set only on GM
+     *  messages whose turn changed the notebook. Deleting, rewinding or regenerating
+     *  the turn restores it (`rollbackNotebook`), so its notes do not outlive it. */
+    notebookBefore?: NotebookNote[];
 };
 
 export type Campaign = {
@@ -100,6 +107,24 @@ export const RELATIONSHIP_MEMORY_IMPACTS = [
     'passing', 'remembered', 'formative', 'carried',
 ] as const;
 
+/** What a memory is about. Two memories contradict only when they share one. Not the
+ *  "theme charge" of the reading layer, which is how a room's mood stirs a memory's. */
+export const RELATIONSHIP_MEMORY_THEMES = [
+    'trust', 'loyalty', 'safety', 'boundaries',
+    'affection', 'respect', 'control', 'values',
+] as const;
+
+/** Things that go on happening between two people, so their repeats can be counted. Habits only:
+ *  a turning point (a rescue, a betrayal, a lie) must never be merged with another, so it has no
+ *  entry here and is stored as `''`. */
+export const RELATIONSHIP_MEMORY_KINDS = [
+    'kiss', 'embrace', 'touch', 'sex', 'flirting', 'teasing', 'comfort', 'care',
+    'praise', 'gift', 'shared meal', 'shared fun', 'talk', 'help', 'training',
+    'fighting together', 'argument', 'insult', 'threat', 'order', 'cold shoulder', 'violence',
+] as const;
+
+export type RelationshipMemoryKind = typeof RELATIONSHIP_MEMORY_KINDS[number];
+export type RelationshipMemoryTheme = typeof RELATIONSHIP_MEMORY_THEMES[number];
 export type RelationshipMemoryMood = typeof RELATIONSHIP_MEMORY_MOODS[number];
 export type RelationshipMemoryImpact = typeof RELATIONSHIP_MEMORY_IMPACTS[number];
 
@@ -116,16 +141,24 @@ export type RelationshipMemoryRecord = {
     event?: string;
     outcome: string;
     carriedNote?: string;
+    /** At most two. `[]` means none fit; missing means not sorted yet (older records). */
+    themes?: RelationshipMemoryTheme[];
+    /** Which habit it was, so repeats can be counted. `''` means it stands on its own; missing
+     *  means not labelled yet (older records). */
+    kind?: RelationshipMemoryKind | '';
     source: RelationshipMemorySource;
     subjectInferred?: boolean;
     /** Read-time synthetic line produced by WO-6; never written back to the full log. */
     eraId?: string;
+    /** Read-time only: how many memories an era or a counted repeat stands for. */
     absorbedCount?: number;
 };
 
 export type RelationshipMemoryFault = {
     sceneId: string;
     message: string;
+    /** The whole rating failed, so nothing was recorded and the scene can be rated again. */
+    ratingFailed?: boolean;
 };
 
 export type RelationshipMemoryViewRecord = RelationshipMemoryRecord & {

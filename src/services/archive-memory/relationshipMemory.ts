@@ -2,85 +2,15 @@ import { parsePresentHeader, resolvePresentNpcs } from '../npc/presentHeader';
 import type { NPCEntry, PlayerCharacter, RelationshipMemoryFault, RelationshipMemoryImpact, RelationshipMemoryMood, RelationshipMemoryRecord } from '../../types';
 import { RELATIONSHIP_MEMORY_IMPACTS, RELATIONSHIP_MEMORY_MOODS } from '../../types';
 import type { ModelRequest, ModelResponse } from '../turn/hostFacade';
+import { UtilityTimeoutError } from '../../utils/llmCall';
 import { extractJsonRobust } from '../infrastructure/jsonExtract';
+import { renderPrompt } from '../prompts/promptRegistry';
+import { defaultPromptText } from '../prompts/promptCatalog';
+import { RELATIONSHIP_MEMORY_READING_WEIGHTS } from '../npc/relationshipMemoryReading';
+import { countOccurrences, describeKinds, parseMemoryKind } from './relationshipMemoryKinds';
+import { parseMemoryThemes } from './relationshipMemoryThemes';
 
-export const RELATIONSHIP_MEMORY_PROMPT = `You are recording what happened between people in one scene of an ongoing story —
-as each of them would remember it, not as a narrator would summarise it.
-
-[SCENE]
-{committed scene text}
-
-[PRESENT]
-{names; mark the player character}
-
-Emit one record per DIRECTED pair that something actually passed through.
-A record is one person's memory OF another. The same moment is often
-triumphant for one of them and humbling for the other — record each side
-separately when both are present.
-
-If nothing passed between two people, emit nothing for that pair. Being in
-the same room is not a memory. Most pairs in most scenes produce nothing,
-and emitting nothing is the correct answer, not a failure.
-
-For each record:
-
-mood — the emotional register. Exactly one of:
-  tender         intimacy, care, closeness
-  companionable  easy, warm, ordinary — friendship, not intimacy
-  triumphant     victory, pride, vindication
-  humbling       defeat, shame, being seen at your lowest
-  hostile        anger, violence, open confrontation
-  fraught        tension without open conflict — suspicion, things unsaid
-  grave          grief, loss, solemnity
-  logistical     nothing emotional passed — business, travel, information
-
-impact — how much this will weigh on them. Answer the tests, in order:
-  passing        they would never think of this again
-  remembered     they would bring this up
-  formative      it changed how they read the other person
-  carried        they will carry this for the rest of their life
-
-  Most moments are \`passing\`. That is not a flat scene — ordinary life is
-  mostly passing, and a story where everything is formative has no shape.
-  Reach past \`remembered\` only when the test is plainly met.
-
-  \`carried\` also requires you to name what they carry, in one short clause.
-  If you cannot finish that sentence, it is not carried — say \`formative\`.
-
-event — what the OTHER person did, or what happened to them. Fifteen words or
-  fewer. This is the part both people in the room would agree on. "put a hand
-  on her head", "burned the supply train", "paid him so he would NOT go to the
-  docks". Concrete and visual, with the specifics (who, where, how much) — a
-  later writer has only this line to work from. Keep negations and conditions
-  exactly as the scene has them.
-
-outcome — what THIS person VISIBLY did in response. Fifteen words or fewer. What
-  an observer saw, never what they felt inside. "went silent and left", not
-  "felt betrayed".
-
-Write event, outcome and carried in the same language as the scene, and keep
-names exactly as the scene spells them. Only the JSON keys, mood and impact
-stay in English.
-
-  event and outcome are two different facts. Do not put the reaction in
-  \`event\`, and do not restate the event in \`outcome\`.
-
-GOOD: {"subject":"Edelgard","target":"Byleth","mood":"humbling",
-       "impact":"carried","carried":"that he chose which of her students lived",
-       "event":"spared some of her students, killed others",
-       "outcome":"asked him to be quick"}
-GOOD: {"subject":"Edelgard","target":"Byleth","mood":"tender",
-       "impact":"formative","event":"put a hand on her head",
-       "outcome":"went red and said nothing"}
-BAD:  {"subject":"Edelgard","target":"Byleth","mood":"hostile",
-       "impact":"formative","event":"she felt humiliated",
-       "outcome":"felt her world collapse"}
-      — \`event\` holds a feeling instead of the other person's action, \`outcome\`
-        describes an interior state no observer could see, and the moment is
-        plainly \`carried\` but no clause was offered.
-
-Return JSON only:
-{"records":[ ... ]}`;
+export const RELATIONSHIP_MEMORY_PROMPT = defaultPromptText('memory.relationship');
 
 export type RelationshipMemoryParticipants = {
     presentNames: string[];
@@ -97,6 +27,10 @@ type RawRelationshipMemoryRecord = {
     outcome?: unknown;
     carried?: unknown;
     carriedNote?: unknown;
+    themes?: unknown;
+    theme?: unknown;
+    kind?: unknown;
+    changed?: unknown;
 };
 
 export type RelationshipMemoryCollections = {
@@ -151,29 +85,49 @@ export function getRelationshipMemoryParticipants(
     return { presentNames, onStageNpcs, playerCharacter };
 }
 
+/** What the people here already remember of each other, by kind and count, one line per pair. */
+function knownMoments(
+    participants: RelationshipMemoryParticipants,
+    earlier: readonly RelationshipMemoryRecord[],
+): string {
+    const names = new Map(participants.onStageNpcs.map(npc => [npc.id, npc.name]));
+    names.set('MC', participants.playerCharacter?.name || 'the player character');
+    const pairs = new Map<string, RelationshipMemoryRecord[]>();
+    for (const record of earlier) {
+        if (!names.has(record.subject) || !names.has(record.target)) continue;
+        const pair = `${names.get(record.subject)} about ${names.get(record.target)}`;
+        pairs.set(pair, [...(pairs.get(pair) ?? []), record]);
+    }
+    return [...pairs]
+        .map(([pair, records]) => [pair, describeKinds(records)])
+        .filter(([, kinds]) => kinds)
+        .map(([pair, kinds]) => `${pair}: ${kinds}`)
+        .join('\n') || 'nothing yet';
+}
+
 export function buildRelationshipMemoryPrompt(
     sceneText: string,
     participants: RelationshipMemoryParticipants,
+    earlier: readonly RelationshipMemoryRecord[] = [],
 ): string {
     const pcAliases = participants.playerCharacter ? aliasesFor(participants.playerCharacter) : [];
     const present = participants.presentNames.map(name => {
         const isPc = pcAliases.some(alias => alias.toLowerCase() === name.toLowerCase());
         return isPc ? name + ' (player character)' : name;
     }).join(', ');
-    return RELATIONSHIP_MEMORY_PROMPT
-        .replace('{committed scene text}', sceneText)
-        .replace('{names; mark the player character}', present);
+    return renderPrompt('memory.relationship', { sceneText, present, known: knownMoments(participants, earlier) });
 }
 
 export function normaliseRelationshipMemoryRecords(
     sceneId: string,
     raw: unknown,
     participants: RelationshipMemoryParticipants,
+    earlier: readonly RelationshipMemoryRecord[] = [],
 ): RelationshipMemoryCollections {
     const wholeFault = (message: string): RelationshipMemoryCollections => ({
         npcToMc: [],
         npcToNpc: [],
-        faults: [{ sceneId, message }],
+        faults: [{ sceneId, message, ratingFailed: true }],
     });
     if (!Array.isArray(raw)) return wholeFault('Relationship memory response did not contain a records array.');
 
@@ -210,6 +164,9 @@ export function normaliseRelationshipMemoryRecords(
         if (!outcome) continue;
 
         const carriedNote = normalise(item.carriedNote ?? item.carried);
+        // A bad theme never costs the memory: without one it is sorted later.
+        const themes = parseMemoryThemes(item.themes ?? item.theme);
+        const kind = parseMemoryKind(item.kind);
         const finalImpact = impact === 'carried' && !carriedNote ? 'formative' : impact;
         const record: RelationshipMemoryRecord = {
             sceneId,
@@ -220,9 +177,16 @@ export function normaliseRelationshipMemoryRecords(
             event,
             outcome,
             ...(finalImpact === 'carried' && carriedNote ? { carriedNote: carriedNote.slice(0, MEMORY_LINE_CHARS) } : {}),
+            ...(themes ? { themes } : {}),
+            ...(kind !== undefined ? { kind } : {}),
             source: 'recorded',
             ...(isMc && !participants.playerCharacter ? { subjectInferred: true } : {}),
         };
+        // Like `carried` without a note: a habit only changes someone if the model can say how.
+        if (record.impact === 'formative' && !normalise(item.changed)
+            && countOccurrences(record, earlier) >= RELATIONSHIP_MEMORY_READING_WEIGHTS.repeat.count) {
+            record.impact = 'remembered';
+        }
         if (isMc) npcToMc.push(record);
         else npcToNpc.push(record);
     }
@@ -234,10 +198,14 @@ export async function rateRelationshipMemory(
     sceneText: string,
     participants: RelationshipMemoryParticipants,
     modelCall: (request: ModelRequest) => Promise<ModelResponse>,
+    /** Everything recorded so far, so a repeat can be told from a first time. */
+    existing: readonly RelationshipMemoryRecord[] = [],
 ): Promise<RelationshipMemoryCollections> {
+    // Re-rating a scene must not count its own old records as earlier times.
+    const earlier = existing.filter(record => Number.parseInt(record.sceneId, 10) !== Number.parseInt(sceneId, 10));
     try {
         const response = await modelCall({
-            prompt: buildRelationshipMemoryPrompt(sceneText, participants),
+            prompt: buildRelationshipMemoryPrompt(sceneText, participants, earlier),
             maxTokens: 1200,
             thinkingEffort: 'off',
             temperature: 0.1,
@@ -246,12 +214,15 @@ export async function rateRelationshipMemory(
         });
         const parsed = extractJsonRobust<{ records?: unknown }>(response.content, { records: [] });
         if (!parsed.parseOk) {
-            return { npcToMc: [], npcToNpc: [], faults: [{ sceneId, message: 'Relationship memory response could not be parsed as JSON.' }] };
+            return { npcToMc: [], npcToNpc: [], faults: [{ sceneId, message: 'Relationship memory response could not be parsed as JSON.', ratingFailed: true }] };
         }
-        return normaliseRelationshipMemoryRecords(sceneId, parsed.value.records, participants);
+        return normaliseRelationshipMemoryRecords(sceneId, parsed.value.records, participants, earlier);
     } catch (error) {
         console.warn('[RelationshipMemory] Rating failed:', error);
-        return { npcToMc: [], npcToNpc: [], faults: [{ sceneId, message: 'Relationship memory rating failed.' }] };
+        const message = error instanceof UtilityTimeoutError
+            ? 'Relationship memory rating timed out.'
+            : 'Relationship memory rating failed.';
+        return { npcToMc: [], npcToNpc: [], faults: [{ sceneId, message, ratingFailed: true }] };
     }
 }
 

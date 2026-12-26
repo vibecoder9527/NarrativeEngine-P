@@ -1,6 +1,7 @@
-import { DATA_DIR, SETTINGS_FILE, readJson } from './fileStore.js';
+import { DATA_DIR, SETTINGS_FILE, readJson, writeJson } from './fileStore.js';
 import path from 'path';
 import fs from 'fs';
+import { isValidModelId } from './embeddingModelHub.js';
 
 const CACHE_DIR = path.join(DATA_DIR, '.embeddings_cache');
 
@@ -13,17 +14,24 @@ const CACHE_DIR = path.join(DATA_DIR, '.embeddings_cache');
  *   dtype            transformers.js dtype; q8 loads onnx/model_quantized.onnx
  *   queryPrefix      put before text that is searched FOR (embedQuery)
  *   passagePrefix    put before text that is stored and searched (embedText/embedBatch)
+ *   pooling          how token vectors become one vector: 'mean' or 'cls' (first
+ *                    token). It must match the model's training; the wrong one
+ *                    still returns vectors, just bad ones.
  *   maxInputTokens   the model reads at most this many tokens; the tokenizer truncates
  *   approxDownloadMB weights + tokenizer, shown in settings before the download
  *
- * Multilingual pick: Xenova/multilingual-e5-small. It has a transformers.js ONNX
- * build with a q8 file (onnx/model_quantized.onnx, 118 MB, plus a 17 MB tokenizer),
- * uses mean pooling like mxbai (so the same pipeline call works), covers ~100
- * languages including Polish, and is fast on CPU. The alternative, Xenova/bge-m3,
- * is 570 MB at q8, uses CLS pooling and is several times slower per passage on
- * CPU; its 8k context buys nothing here because scenes are embedded as
- * ~1,500-character passages. e5 is trained with "query: " / "passage: " prefixes
- * and loses quality without them.
+ * English alternative: Alibaba-NLP/gte-modernbert-base (149M params, q8 150 MB,
+ * Apache-2.0). On its model card's comparison it edges mxbai on retrieval (BEIR
+ * 55.3 vs MTEB retrieval 54.4) at under half the size, so it is faster on CPU; it
+ * reads 8k tokens and takes no prefixes. CLS pooling.
+ *
+ * Multilingual tiers: Xenova/multilingual-e5-small / -base / -large, the same model
+ * family at three sizes (q8: 135 / 280 / 560 MB). On PIRB, the 41-task Polish
+ * retrieval benchmark, they score 50.7 / 53.1 / 57.3 NDCG@10. All use mean pooling
+ * and the "query: " / "passage: " prefixes, and lose quality without them.
+ * Xenova/bge-m3 was passed over: 570 MB at q8, several times slower per passage on
+ * CPU, and no better than e5-large; its 8k context buys nothing here because
+ * scenes are embedded as ~1,500-character passages.
  */
 export const EMBEDDING_MODELS = Object.freeze({
     english: Object.freeze({
@@ -37,10 +45,25 @@ export const EMBEDDING_MODELS = Object.freeze({
         // none (model card).
         queryPrefix: 'Represent this sentence for searching relevant passages: ',
         passagePrefix: '',
+        pooling: 'mean',
         maxInputTokens: 512,
         approxDownloadMB: 340,
         weightsFile: 'onnx/model_quantized.onnx',
     }),
+    'english-gte': Object.freeze({
+        key: 'english-gte',
+        id: 'Alibaba-NLP/gte-modernbert-base',
+        provider: 'local-gte-modernbert',
+        dims: 768,
+        dtype: 'q8',
+        queryPrefix: '',
+        passagePrefix: '',
+        pooling: 'cls',
+        maxInputTokens: 8192,
+        approxDownloadMB: 155,
+        weightsFile: 'onnx/model_quantized.onnx',
+    }),
+    // Key kept as 'multilingual' (not 'multilingual-small'): saved settings use it.
     multilingual: Object.freeze({
         key: 'multilingual',
         id: 'Xenova/multilingual-e5-small',
@@ -49,8 +72,35 @@ export const EMBEDDING_MODELS = Object.freeze({
         dtype: 'q8',
         queryPrefix: 'query: ',
         passagePrefix: 'passage: ',
+        pooling: 'mean',
         maxInputTokens: 512,
         approxDownloadMB: 135,
+        weightsFile: 'onnx/model_quantized.onnx',
+    }),
+    'multilingual-base': Object.freeze({
+        key: 'multilingual-base',
+        id: 'Xenova/multilingual-e5-base',
+        provider: 'local-e5-multilingual-base',
+        dims: 768,
+        dtype: 'q8',
+        queryPrefix: 'query: ',
+        passagePrefix: 'passage: ',
+        pooling: 'mean',
+        maxInputTokens: 512,
+        approxDownloadMB: 295,
+        weightsFile: 'onnx/model_quantized.onnx',
+    }),
+    'multilingual-large': Object.freeze({
+        key: 'multilingual-large',
+        id: 'Xenova/multilingual-e5-large',
+        provider: 'local-e5-multilingual-large',
+        dims: 1024,
+        dtype: 'q8',
+        queryPrefix: 'query: ',
+        passagePrefix: 'passage: ',
+        pooling: 'mean',
+        maxInputTokens: 512,
+        approxDownloadMB: 580,
         weightsFile: 'onnx/model_quantized.onnx',
     }),
 });
@@ -60,9 +110,71 @@ export const DEFAULT_EMBEDDING_MODEL_KEY = 'english';
 /** Server setting (data/settings.json → settings) holding the player's model choice. */
 export const EMBEDDING_MODEL_SETTING_KEY = 'embeddingModelKey';
 
-/** The registry entry for `key`; the default for anything unknown. */
+/**
+ * Server setting holding the models the player added from Hugging Face. Same shape
+ * as a registry entry, plus `dataFiles` (weights kept beside the ONNX graph) and a
+ * fourth pooling, 'sentence_embedding': the model pools inside its own graph.
+ */
+export const CUSTOM_MODELS_SETTING_KEY = 'embeddingCustomModels';
+
+export const customModelKey = (id) => `custom:${id}`;
+
+const CUSTOM_MODEL_POOLINGS = ['mean', 'cls', 'last_token', 'sentence_embedding'];
+
+function isUsableCustomSpec(m) {
+    return !!m && isValidModelId(m.id) && m.key === customModelKey(m.id)
+        && Number.isInteger(m.dims) && m.dims > 0
+        && typeof m.dtype === 'string' && typeof m.weightsFile === 'string'
+        && Array.isArray(m.dataFiles) && CUSTOM_MODEL_POOLINGS.includes(m.pooling)
+        && typeof m.queryPrefix === 'string' && typeof m.passagePrefix === 'string';
+}
+
+let customModels = null;   // read from settings once; every change goes through writeCustomModels
+
+function getCustomModels() {
+    if (customModels === null) {
+        const saved = readJson(SETTINGS_FILE, {})?.settings?.[CUSTOM_MODELS_SETTING_KEY];
+        customModels = Array.isArray(saved) ? saved.filter(isUsableCustomSpec) : [];
+    }
+    return customModels;
+}
+
+function writeCustomModels(models) {
+    const settings = readJson(SETTINGS_FILE, {}) ?? {};
+    settings.settings ??= {};
+    settings.settings[CUSTOM_MODELS_SETTING_KEY] = models;
+    writeJson(SETTINGS_FILE, settings);
+    customModels = models;
+}
+
+/** Add a model from `loadCustomModel`, replacing an earlier entry for the same repo. */
+export function saveCustomModel(spec) {
+    if (!isUsableCustomSpec(spec)) throw new Error('Invalid custom embedding model');
+    writeCustomModels([...getCustomModels().filter(m => m.key !== spec.key), spec]);
+}
+
+/** Forget a custom model and delete its downloaded files. */
+export function deleteCustomModel(key) {
+    const spec = getCustomModels().find(m => m.key === key);
+    if (!spec) throw new Error(`Unknown custom embedding model: ${key}`);
+    fs.rmSync(path.join(CACHE_DIR, ...spec.id.split('/')), { recursive: true, force: true, maxRetries: 3 });
+    writeCustomModels(getCustomModels().filter(m => m.key !== key));
+}
+
+/** Every model the player can pick: the registry, then their own. */
+export function listModels() {
+    return [...Object.values(EMBEDDING_MODELS), ...getCustomModels()];
+}
+
+/** The registry or custom entry for `key`, or undefined. */
+export function findModel(key) {
+    if (Object.hasOwn(EMBEDDING_MODELS, key ?? '')) return EMBEDDING_MODELS[key];
+    return getCustomModels().find(m => m.key === key);
+}
+
+/** The entry for `key`; the default for anything unknown. */
 export function getModelSpec(key) {
-    return EMBEDDING_MODELS[key] ?? EMBEDDING_MODELS[DEFAULT_EMBEDDING_MODEL_KEY];
+    return findModel(key) ?? EMBEDDING_MODELS[DEFAULT_EMBEDDING_MODEL_KEY];
 }
 
 /** Text as the model expects it for a search query. */
@@ -81,10 +193,10 @@ export function formatPassage(text, key) {
  * and renames it when complete, so a present file is a whole file.
  */
 export function isModelDownloaded(key) {
-    const spec = EMBEDDING_MODELS[key];
+    const spec = findModel(key);
     if (!spec) return false;
     const dir = path.join(CACHE_DIR, ...spec.id.split('/'));
-    return [spec.weightsFile, 'tokenizer.json', 'config.json']
+    return [spec.weightsFile, ...(spec.dataFiles ?? []), 'tokenizer.json', 'config.json']
         .every(f => fs.existsSync(path.join(dir, f)));
 }
 
@@ -95,7 +207,7 @@ export function isModelDownloaded(key) {
  * or deleted files, fall back to the built-in model instead of breaking recall.
  */
 export function resolveModelKey(requested, downloaded = isModelDownloaded) {
-    if (!requested || !EMBEDDING_MODELS[requested]) return DEFAULT_EMBEDDING_MODEL_KEY;
+    if (!requested || !findModel(requested)) return DEFAULT_EMBEDDING_MODEL_KEY;
     if (requested === DEFAULT_EMBEDDING_MODEL_KEY) return requested;
     return downloaded(requested) ? requested : DEFAULT_EMBEDDING_MODEL_KEY;
 }
@@ -103,7 +215,7 @@ export function resolveModelKey(requested, downloaded = isModelDownloaded) {
 /** The model the player chose in settings (not necessarily the one running). */
 export function readSelectedModelKey() {
     const requested = readJson(SETTINGS_FILE, {})?.settings?.[EMBEDDING_MODEL_SETTING_KEY];
-    return EMBEDDING_MODELS[requested] ? requested : DEFAULT_EMBEDDING_MODEL_KEY;
+    return findModel(requested) ? requested : DEFAULT_EMBEDDING_MODEL_KEY;
 }
 
 let activeKey = null;
@@ -119,7 +231,7 @@ function activeSpec() {
             console.warn(`[Embedder] Selected model "${requested}" is not downloaded; using "${activeKey}".`);
         }
     }
-    return EMBEDDING_MODELS[activeKey];
+    return getModelSpec(activeKey);
 }
 
 /** Registry key of the model in use. */
@@ -185,11 +297,34 @@ function ensureCacheDir() {
 async function createExtractor(spec, progressCallback) {
     ensureCacheDir();
     const { pipeline } = await import('@huggingface/transformers');
-    return pipeline('feature-extraction', spec.id, {
+    const model = await pipeline('feature-extraction', spec.id, {
         dtype: spec.dtype,
         cache_dir: CACHE_DIR,
+        ...(spec.dataFiles?.length ? { use_external_data_format: spec.dataFiles.length } : {}),
         ...(progressCallback ? { progress_callback: progressCallback } : {}),
     });
+    if (spec.dataFiles) fitCustomTokenizer(model);
+    return model;
+}
+
+// Some repos publish no input limit for the tokenizer; longer text would then
+// overrun the model's positions and fail. Take the limit from the model instead.
+function fitCustomTokenizer(model) {
+    const positions = model.model?.config?.max_position_embeddings;
+    const config = model.tokenizer?._tokenizerConfig;
+    // Two short of the table: RoBERTa-style models reserve two positions.
+    if (config && positions > 2 && !(config.model_max_length <= positions)) config.model_max_length = positions - 2;
+}
+
+/** Run `texts` and pool them the way `pooling` says. Returns one normalized row per text. */
+async function embedWith(model, texts, pooling) {
+    if (pooling === 'sentence_embedding') {
+        const outputs = await model.model(model.tokenizer(texts, { padding: true, truncation: true }));
+        return outputs.sentence_embedding.normalize(2, -1);
+    }
+    // 'last_token' reads the final position, which must be text and not padding.
+    if (pooling === 'last_token') model.tokenizer.padding_side = 'left';
+    return model(texts, { pooling, normalize: true });
 }
 
 let loadingPromise = null;
@@ -227,12 +362,52 @@ async function loadModel() {
  * when offline or the download fails; the active model is untouched either way.
  */
 export async function downloadModel(key, onProgress) {
-    const spec = EMBEDDING_MODELS[key];
+    const spec = findModel(key);
     if (!spec) throw new Error(`Unknown embedding model: ${key}`);
     const model = await createExtractor(spec, onProgress);
     // One inference proves the files are usable, not just present.
-    await model('warmup', { pooling: 'mean', normalize: true });
+    await embedWith(model, ['warmup'], spec.pooling);
     return model;
+}
+
+/**
+ * Download and load a model found by `inspectHubModel`, and settle what only the
+ * loaded model can tell: its vector size, and whether it pools by itself. A model
+ * with its own `sentence_embedding` output is used that way unless the player
+ * forced a pooling, because that output carries every layer it was trained with
+ * (EmbeddingGemma has two after pooling). Rejects a model that gives no usable vectors.
+ * @returns {Promise<{ model: object, spec: object }>} spec is ready for saveCustomModel
+ */
+export async function loadCustomModel(found, onProgress) {
+    const model = await createExtractor(found, onProgress);
+    try {
+        let pooling = found.forcedPooling;
+        if (!pooling) {
+            const outputs = await model.model(model.tokenizer(['warmup'], { padding: true, truncation: true }));
+            pooling = outputs.sentence_embedding?.dims?.length === 2 ? 'sentence_embedding' : (found.pooling ?? 'mean');
+        }
+        const out = await embedWith(model, ['warmup', 'a longer second text'], pooling);
+        if (out.type !== 'float32' || out.dims.length !== 2 || out.dims[0] !== 2 || !out.data.every(Number.isFinite)) {
+            throw new Error('This model does not produce usable embeddings.');
+        }
+        const spec = {
+            key: customModelKey(found.id),
+            id: found.id,
+            provider: 'local-custom',
+            dims: out.dims[1],
+            dtype: found.dtype,
+            queryPrefix: found.queryPrefix,
+            passagePrefix: found.passagePrefix,
+            pooling,
+            approxDownloadMB: found.approxDownloadMB,
+            weightsFile: found.weightsFile,
+            dataFiles: found.dataFiles,
+        };
+        return { model, spec };
+    } catch (err) {
+        void model.dispose?.();
+        throw err;
+    }
 }
 
 /**
@@ -241,7 +416,7 @@ export async function downloadModel(key, onProgress) {
  * pipeline from `downloadModel` to adopt it instead of loading it again.
  */
 export function setActiveModel(key, preloaded = null) {
-    const spec = EMBEDDING_MODELS[key];
+    const spec = findModel(key);
     if (!spec) throw new Error(`Unknown embedding model: ${key}`);
     const old = extractor;
     generation++;
@@ -262,8 +437,7 @@ export async function warmup() {
         try {
             const start = Date.now();
             const model = await loadModel();
-            const result = await model('warmup', { pooling: 'mean', normalize: true });
-            void result;
+            await embedWith(model, ['warmup'], activeSpec().pooling);
             modelReady = true;
             const ms = Date.now() - start;
             console.log(`[Embedder] Warmup complete (${ms}ms)`);
@@ -291,9 +465,10 @@ function assertGeneration(gen) {
 
 async function runInference(texts) {
     const gen = generation;
+    const { pooling } = activeSpec();
     const model = await loadModel();
     assertGeneration(gen);
-    const output = await model(texts, { pooling: 'mean', normalize: true });
+    const output = await embedWith(model, texts, pooling);
     assertGeneration(gen);
     modelReady = true;
     const data = output.data;
@@ -382,8 +557,15 @@ export function getActiveProvider() {
     return activeSpec().provider;
 }
 
+/**
+ * Identifies the vectors the running model makes; a different value rebuilds the
+ * store. For a custom model that includes its pooling and prefixes, which the
+ * player can change by adding the same repo again.
+ */
 export function getActiveModelId() {
-    return activeSpec().id;
+    const spec = activeSpec();
+    if (!spec.dataFiles) return spec.id;
+    return `${spec.id}#${JSON.stringify([spec.dtype, spec.pooling, spec.queryPrefix, spec.passagePrefix])}`;
 }
 
 /** Embed text that is searched FOR (a player message, an expanded query). */
@@ -394,8 +576,8 @@ export async function embedQuery(text) {
 
 // A scene is embedded as passages of its own prose and ranked by its best passage,
 // so the whole scene is searchable: GMs often recap the deal or the outcome at the
-// END of a scene. Both registry models read at most 512 tokens per input (see
-// `maxInputTokens`); ~1,500 characters plus the context line stays under that.
+// END of a scene. The smallest input limit among the registry models is 512 tokens
+// (see `maxInputTokens`); ~1,500 characters plus the context line stays under that.
 const PASSAGE_CHARS = 1500;
 const MAX_PASSAGES_PER_SCENE = 16;
 

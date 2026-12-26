@@ -1,12 +1,14 @@
 import { applyInjections, injectionTrigger, activeInjections, injectionText } from '../payload/promptInjections';
+import { MESSAGE_OVERHEAD_TOKENS, requestTokens, trimOldestHistory } from '../payload/fitRequest';
 import { countTokens } from '../infrastructure/tokenizer';
-import type { EndpointConfig, ProviderConfig, SamplingConfig, ThinkingEffort } from '../../types';
+import type { EndpointConfig, LLMProvider, ProviderConfig, SamplingConfig, ThinkingEffort } from '../../types';
 import { uid } from '../../utils/uid';
 import { getQueueForEndpoint } from './llmRequestQueue';
-import { getChatUrl, getModelsUrl, buildChatHeaders, buildChatBody, getApiFormat, extractStreamDelta, extractStreamToolCall, serviceTierHostOf } from '../../utils/llmApiHelper';
+import { getChatUrl, getModelsUrl, buildChatHeaders, buildChatBody, getApiFormat, extractStreamDelta, extractStreamToolCall, extractFullReply, serviceTierHostOf } from '../../utils/llmApiHelper';
 import { recordCacheUsage, type LLMUsage } from './cacheTelemetry';
 import { llmFetch } from './llmFetch';
 import { startUtilityCall } from './utilityCallTracker';
+import { routeProvider } from './stepRouting';
 import { normalizeStoryTimeoutSeconds } from './timeouts';
 
 const STORY_LABEL = 'story-generation';
@@ -36,9 +38,20 @@ export async function sendMessage(
      *  Additive — existing chat callers omit it and behave exactly as before. */
     onReasoning?: (reasoning: string) => void,
     onRequestBody?: (body: string) => void,
+    /** Debug: what came back for the request passed to onRequestBody. Pairs with it. */
+    onResponseBody?: (text: string) => void,
 ) {
+    // The preset may send this step to another slot's model. Callers pass the
+    // original slot's own thinking level; when routed, use the new slot's instead.
+    const routed = routeProvider(trackingLabel ?? STORY_LABEL, provider);
+    if (routed !== provider) {
+        if (thinkingEffort === (provider as EndpointConfig).thinkingEffort) thinkingEffort = (routed as EndpointConfig).thinkingEffort;
+        provider = routed;
+    }
     const format = getApiFormat(provider);
-    const url = getChatUrl(provider, { stream: true });
+    // The provider's "Enable Streaming" toggle. Unset means on.
+    const streaming = (provider as LLMProvider).streamingEnabled !== false;
+    const url = getChatUrl(provider, { stream: streaming });
     const headers = buildChatHeaders(provider);
 
     // Hoisted out of the try block so the catch can see them for terminal-state classification.
@@ -55,6 +68,17 @@ export async function sendMessage(
     });
     let streamTimedOut = false;
     let streamSettled = false;
+    // Debug mode: what the model sent back, assembled from the stream. Memory only.
+    let fullText = '';
+    let reasoningContent = '';
+    let debugRequestIndex = -1;
+    let debugRequestSent = false;
+    const recordDebugResponse = (extra?: { toolCall?: { name: string; arguments: string }; error?: string }) => {
+        if (!debugRequestSent) return;
+        const text = formatDebugResponse({ text: fullText, reasoning: reasoningContent, ...extra });
+        if (onResponseBody) onResponseBody(text);
+        else trackerHandle.recordResponseBody(debugRequestIndex, text);
+    };
     trackerHandle.deadlinePromise.then(() => {
         if (streamSettled) return;
         streamTimedOut = true;
@@ -67,17 +91,25 @@ export async function sendMessage(
         const trigger = injectionTrigger(trackingLabel);
         const injections = requestState.activeCampaignId ? requestState.context?.promptInjections : undefined;
         if (trigger) {
-            const tokens = activeInjections(injections, trigger).reduce((sum, item) => sum + countTokens(injectionText(item)) + 8, 0);
+            const tokens = activeInjections(injections, trigger).reduce((sum, item) => sum + countTokens(injectionText(item)) + MESSAGE_OVERHEAD_TOKENS, 0);
             if (tokens >= (settings.contextLimit || 8192)) throw new Error('Prompt injections exceed the context budget. Shorten or disable an injection.');
         }
-        const requestMessages = trigger ? applyInjections(messages, injections, trigger, format) : messages;
-        if (requestMessages !== messages) {
-            const requestTokens = requestMessages.reduce((sum, message) => sum + countTokens(message.content ?? '') + 8, 0);
-            if (requestTokens > (settings.contextLimit || 8192)) {
-                throw new Error('This request plus prompt injections exceeds the context budget. Shorten the injections or start a new turn to refit history.');
+        let requestMessages = trigger ? applyInjections(messages, injections, trigger, format) : messages;
+        if (trigger && requestMessages !== messages) {
+            // A cached payload (Retry, swipe, Continue) or a turn grown by tool results can
+            // outgrow the limit it was fitted to: give up the oldest history before failing.
+            const limit = settings.contextLimit || 8192;
+            const excess = requestTokens(requestMessages) - limit;
+            if (excess > 0) {
+                const trimmed = trimOldestHistory(messages, excess, trigger);
+                requestMessages = applyInjections(trimmed, injections, trigger, format);
+                console.warn(`[LLM] Request was ${excess} tokens over the context budget; dropped ${messages.length - trimmed.length} oldest history message(s).`);
+                if (requestTokens(requestMessages) > limit) {
+                    throw new Error('This request plus prompt injections exceeds the context budget even without older history. Raise the context limit or shorten the injections.');
+                }
             }
         }
-        const payload = buildChatBody(provider, requestMessages, { stream: true, tools: tools ?? [], sampling, thinkingEffort });
+        const payload = buildChatBody(provider, requestMessages, { stream: streaming, tools: tools ?? [], sampling, thinkingEffort });
 
         // Gemini auth: append ?key= to URL
         let fetchUrl = url;
@@ -92,7 +124,8 @@ export async function sendMessage(
             const body = JSON.stringify(payload);
             if (!controller.signal.aborted) {
                 onRequestBody?.(body);
-                if (settings.debugMode && !onRequestBody) trackerHandle.recordRequestBody(body);
+                if (settings.debugMode && !onRequestBody) debugRequestIndex = trackerHandle.recordRequestBody(body);
+                debugRequestSent = !!onRequestBody || debugRequestIndex >= 0;
             }
             const res = await llmFetch(fetchUrl, {
                 method: 'POST',
@@ -105,111 +138,124 @@ export async function sendMessage(
                 const errBody = await res.text();
                 if (res.status === 429 || res.status === 503 || res.status === 529) queue.onRateLimitHit();
                 streamSettled = true;
+                recordDebugResponse({ error: `API error ${res.status}: ${errBody}` });
                 trackerHandle.settleError('error', `API error ${res.status}: ${errBody}`);
                 onError(`API error ${res.status}: ${errBody}`);
                 return;
             }
 
-            const reader = res.body?.getReader();
-            if (!reader) {
-                streamSettled = true;
-                trackerHandle.settleError('error', 'No readable stream in response');
-                onError('No readable stream in response');
-                return;
-            }
-
-            const decoder = new TextDecoder();
-            let buffer = '';
-            let fullText = '';
-            let reasoningContent = '';
             let streamUsage: LLMUsage | undefined;
 
             let tcId = '';
             let tcName = '';
             let tcArgs = '';
 
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
+            if (!streaming) {
+                // Streaming off: one JSON reply, shown all at once.
+                const data = await res.json();
+                trackerHandle.recordResponseCost(data);
+                streamUsage = (data as { usage?: LLMUsage }).usage;
+                const reply = extractFullReply(data, provider);
+                fullText = reply.text;
+                reasoningContent = reply.reasoning;
+                if (reasoningContent) onReasoning?.(reasoningContent);
+                if (reply.toolCall) ({ id: tcId, name: tcName, arguments: tcArgs } = reply.toolCall);
+                if (fullText) onChunk(fullText);
+            } else {
+                const reader = res.body?.getReader();
+                if (!reader) {
+                    streamSettled = true;
+                    trackerHandle.settleError('error', 'No readable stream in response');
+                    onError('No readable stream in response');
+                    return;
+                }
 
-                // Rolling idle timeout: each chunk resets the tracker deadline so a slow-but-
-                // streaming reply isn't killed mid-token. EXTEND from the UI pushes it further.
-                trackerHandle.resetDeadline(idleTimeoutMs);
+                const decoder = new TextDecoder();
+                let buffer = '';
 
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split('\n');
-                buffer = lines.pop() || '';
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
 
-                for (const line of lines) {
-                    const trimmed = line.trim();
-                    if (!trimmed) continue;
+                    // Rolling idle timeout: each chunk resets the tracker deadline so a slow-but-
+                    // streaming reply isn't killed mid-token. EXTEND from the UI pushes it further.
+                    trackerHandle.resetDeadline(idleTimeoutMs);
 
-                    if (format === 'ollama') {
-                        try {
-                            const parsed = JSON.parse(trimmed);
-                            if (parsed.message?.content) {
-                                fullText += parsed.message.content;
-                                onChunk(fullText);
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() || '';
+
+                    for (const line of lines) {
+                        const trimmed = line.trim();
+                        if (!trimmed) continue;
+
+                        if (format === 'ollama') {
+                            try {
+                                const parsed = JSON.parse(trimmed);
+                                if (parsed.message?.content) {
+                                    fullText += parsed.message.content;
+                                    onChunk(fullText);
+                                }
+                            } catch {
+                                // skip malformed chunks
                             }
-                        } catch {
-                            // skip malformed chunks
-                        }
-                    } else if (format === 'claude' || format === 'gemini') {
-                        if (!trimmed.startsWith('data: ')) continue;
-                        const data = trimmed.slice(6);
-                        if (data === '[DONE]') continue;
+                        } else if (format === 'claude' || format === 'gemini') {
+                            if (!trimmed.startsWith('data: ')) continue;
+                            const data = trimmed.slice(6);
+                            if (data === '[DONE]') continue;
 
-                        try {
-                            const parsed = JSON.parse(data);
-                            const delta = extractStreamDelta(parsed, provider);
-                            if (delta) {
-                                fullText += delta;
-                                onChunk(fullText);
+                            try {
+                                const parsed = JSON.parse(data);
+                                const delta = extractStreamDelta(parsed, provider);
+                                if (delta) {
+                                    fullText += delta;
+                                    onChunk(fullText);
+                                }
+
+                                const tc = extractStreamToolCall(parsed, provider);
+                                if (tc) {
+                                    if (tc.id) tcId = tc.id;
+                                    if (tc.name) tcName = tc.name;
+                                    if (tc.arguments) tcArgs += tc.arguments;
+                                }
+                            } catch {
+                                // skip malformed chunks
                             }
+                        } else {
+                            // OpenAI-compatible: Server-Sent Events (SSE)
+                            if (!trimmed.startsWith('data: ')) continue;
+                            const data = trimmed.slice(6);
+                            if (data === '[DONE]') continue;
 
-                            const tc = extractStreamToolCall(parsed, provider);
-                            if (tc) {
-                                if (tc.id) tcId = tc.id;
-                                if (tc.name) tcName = tc.name;
-                                if (tc.arguments) tcArgs += tc.arguments;
+                            try {
+                                const parsed = JSON.parse(data);
+                                // DeepSeek/OpenAI emit a trailing chunk (choices:[]) carrying usage
+                                // when stream_options.include_usage is set.
+                                if (parsed.usage) streamUsage = parsed.usage as LLMUsage;
+                                trackerHandle.recordResponseCost(parsed);
+                                const delta = parsed.choices?.[0]?.delta;
+
+                                if (delta?.content) {
+                                    fullText += delta.content;
+                                    onChunk(fullText);
+                                }
+
+                                // Capture reasoning — handle both field names seen in the wild
+                                const reasoningDelta: string = delta?.reasoning_content ?? delta?.reasoning ?? '';
+                                if (reasoningDelta) {
+                                    reasoningContent += reasoningDelta;
+                                    onReasoning?.(reasoningContent);
+                                }
+
+                                if (delta?.tool_calls && delta.tool_calls.length > 0) {
+                                    const tc = delta.tool_calls[0];
+                                    if (tc.id) tcId = tc.id;
+                                    if (tc.function?.name) tcName = tc.function.name;
+                                    if (tc.function?.arguments) tcArgs += tc.function.arguments;
+                                }
+                            } catch {
+                                // skip malformed chunks
                             }
-                        } catch {
-                            // skip malformed chunks
-                        }
-                    } else {
-                        // OpenAI-compatible: Server-Sent Events (SSE)
-                        if (!trimmed.startsWith('data: ')) continue;
-                        const data = trimmed.slice(6);
-                        if (data === '[DONE]') continue;
-
-                        try {
-                            const parsed = JSON.parse(data);
-                            // DeepSeek/OpenAI emit a trailing chunk (choices:[]) carrying usage
-                            // when stream_options.include_usage is set.
-                            if (parsed.usage) streamUsage = parsed.usage as LLMUsage;
-                            trackerHandle.recordResponseCost(parsed);
-                            const delta = parsed.choices?.[0]?.delta;
-
-                            if (delta?.content) {
-                                fullText += delta.content;
-                                onChunk(fullText);
-                            }
-
-                            // Capture reasoning — handle both field names seen in the wild
-                            const reasoningDelta: string = delta?.reasoning_content ?? delta?.reasoning ?? '';
-                            if (reasoningDelta) {
-                                reasoningContent += reasoningDelta;
-                                onReasoning?.(reasoningContent);
-                            }
-
-                            if (delta?.tool_calls && delta.tool_calls.length > 0) {
-                                const tc = delta.tool_calls[0];
-                                if (tc.id) tcId = tc.id;
-                                if (tc.function?.name) tcName = tc.function.name;
-                                if (tc.function?.arguments) tcArgs += tc.function.arguments;
-                            }
-                        } catch {
-                            // skip malformed chunks
                         }
                     }
                 }
@@ -260,6 +306,7 @@ export async function sendMessage(
             recordCacheUsage(label, streamUsage);
 
             streamSettled = true;
+            recordDebugResponse(tcName ? { toolCall: { name: tcName, arguments: tcArgs } } : undefined);
             if (tcName) {
                 trackerHandle.settleSuccess();
                 onDone(fullText, { id: tcId, name: tcName, arguments: tcArgs }, reasoningContent || undefined);
@@ -272,6 +319,11 @@ export async function sendMessage(
         }
     } catch (err) {
         streamSettled = true;
+        recordDebugResponse({
+            error: streamTimedOut ? 'Timed out (partial response above)'
+                : abortController?.signal.aborted || controller.signal.aborted ? 'Stopped (partial response above)'
+                : err instanceof Error ? err.message : 'Unknown network error',
+        });
         // Distinguish tracker-idle-timeout from user abort from real errors so the strip
         // shows the right terminal state (timeout vs aborted vs error).
         if (streamTimedOut) {
@@ -284,6 +336,16 @@ export async function sendMessage(
         }
         onError(err instanceof Error ? err.message : 'Unknown network error');
     }
+}
+
+/** The debug view's text for one streamed reply: reasoning, content, tool call, error. */
+export function formatDebugResponse(r: { text: string; reasoning?: string; toolCall?: { name: string; arguments: string }; error?: string }): string {
+    const parts: string[] = [];
+    if (r.reasoning) parts.push(`[reasoning]\n${r.reasoning}`);
+    if (r.text || (!r.reasoning && !r.toolCall && !r.error)) parts.push(`[content]\n${r.text || '(empty)'}`);
+    if (r.toolCall) parts.push(`[tool call] ${r.toolCall.name}\n${r.toolCall.arguments}`);
+    if (r.error) parts.push(`[error]\n${r.error}`);
+    return parts.join('\n\n');
 }
 
 export async function testConnection(provider: EndpointConfig | ProviderConfig): Promise<{ ok: boolean; detail: string }> {

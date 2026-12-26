@@ -29,7 +29,7 @@ export type ReadingWidth = 'narrow' | 'standard' | 'wide' | 'full';
 export type ReadingAlign = 'left' | 'center' | 'right';
 /** Story text colours as #rrggbb. An absent key keeps the theme's own colour. */
 export type StoryTextColors = {
-    text?: string; dialogue?: string; singleQuote?: string; bracket?: string; bold?: string; italic?: string;
+    text?: string; dialogue?: string; singleQuote?: string; bracket?: string; bold?: string; italic?: string; name?: string;
 };
 
 export type ThinkingEffort = 'off' | 'low' | 'medium' | 'high' | 'max';
@@ -38,7 +38,7 @@ export type ThinkingEffort = 'off' | 'low' | 'medium' | 'high' | 'max';
 export type ServiceTier = 'flex' | 'priority';
 
 /** Preset slots that carry their own thinking level. Image generation has no thinking. */
-export type ThinkingSlot = 'story' | 'summarizer' | 'utility' | 'auxiliary' | 'vision';
+export type ThinkingSlot = 'story' | 'summarizer' | 'utility' | 'auxiliary' | 'vision' | 'custom1' | 'custom2';
 
 export type EndpointConfig = {
     endpoint: string;
@@ -113,7 +113,13 @@ export type LLMProvider = {
 };
 
 export type InjectionTrigger = 'reply' | 'swipe' | 'continue';
+/** Which generation a card is sent to. `story` = the story AI (chat placement by
+ *  role/depth/mode). The others are helper prompts: the card's text is added in a
+ *  fixed slot ahead of that prompt's output format (services/turn/promptAddenda.ts). */
+export type InjectionTarget = 'story' | 'director' | 'recommender';
 export type PromptInjection = {
+    /** Absent = `story`, so every card saved before targets existed keeps its behaviour. */
+    target?: InjectionTarget;
     id: string;
     name: string;
     enabled: boolean;
@@ -123,6 +129,15 @@ export type PromptInjection = {
     /** Array order breaks ties at the same depth. */
     triggers: InjectionTrigger[];
     mode: 'message' | 'prefill' | 'reasoning';
+};
+
+/** Prompt Modification: a campaign's own text for one built-in prompt
+ *  (services/prompts/promptRegistry.ts). `baseHash` fingerprints the built-in
+ *  text it was written against, so the editor can say when that text changed. */
+export type PromptOverride = {
+    text: string;
+    baseHash: string;
+    updatedAt?: number;
 };
 
 export type AIPreset = {
@@ -140,6 +155,16 @@ export type AIPreset = {
      *  + appearance prose). Optional: unset means the "Read Image" action is unavailable.
      *  Must point at a multimodal model; see services/vision/describeImage.ts. */
     visionAIProviderId?: string;
+    /** Two spare slots the player can point any step at (see `stepRoutes`). */
+    customAI1ProviderId?: string;
+    customAI2ProviderId?: string;
+    /** Optional display names for the custom slots, e.g. "Seal AI". */
+    customAI1Name?: string;
+    customAI2Name?: string;
+    /** Per-step model routing: tracking label -> slot. A step with no entry keeps
+     *  the slot its code picks; a route to an empty slot falls back the same way.
+     *  See services/llm/stepRouting.ts. */
+    stepRoutes?: Partial<Record<string, 'story' | 'summarizer' | 'utility' | 'auxiliary' | 'custom1' | 'custom2'>>;
     /** Thinking level per slot. Unset for a slot means the provider's legacy level.
      *  A per-call `thinkingEffort` (e.g. `'off'` on short JSON calls) still wins. */
     slotThinking?: Partial<Record<ThinkingSlot, ThinkingEffort>>;
@@ -181,6 +206,14 @@ export type AppSettings = {
     rulesBudgetPct?: number;               // fraction of context limit for rules RAG, default 0.10
     autoGenerateRuleKeywords?: boolean;    // default true; false = header+bold extraction only
     storyTimeoutSeconds?: number;          // streaming AI idle deadline, 30-3600 seconds (default 600)
+    /**
+     * Which model the after-turn background jobs use (scene importance, event extraction,
+     * witness capture, NPC name check, chapter seal). 'story' = the Story model (the
+     * behaviour before this setting existed); 'cheaper' = Utility or Summarizer first,
+     * Story only when neither is set. Undefined = the player has not chosen yet: runs
+     * as 'story', and the chat box offers the choice (BackgroundModelPrompt).
+     */
+    backgroundModel?: 'story' | 'cheaper';
     sealTimeoutSeconds?: number;           // chapter seal call deadline, 60-3600 seconds (default 480)
     /** @deprecated No reader since 6969e90 (utility calls use fixed timeouts, llm/timeouts.ts); its controls were removed 2026-10-07. Kept so stored settings load. */
     utilityTimeoutSeconds?: number;
@@ -189,6 +222,12 @@ export type AppSettings = {
     enableArchivePlanner?: boolean;
     retrievalAlgorithm?: 'classic' | 'idf-rrf';
     loreDepth?: 'lean' | 'balanced' | 'deep';  // lore RAG ceiling as a share of contextLimit + relevance-floor leniency; default 'balanced' (services/lore/loreBudget.ts)
+    /** Lore page: the Context Recommender reads AI-written index lines (`LoreChunk.aiSummary`) instead of the heuristic summary. Default false. */
+    aiLoreIndex?: boolean;
+    /** Lore page: when the recommender's lore index is over `aiLoreShortlistTokens`, send only the top 50 keyword matches. Default false. */
+    aiLoreShortlist?: boolean;
+    /** Token size of the lore index above which the shortlist applies. Default 4000. */
+    aiLoreShortlistTokens?: number;
     /** Tokens past scenes may use per turn: any whole number from 500, default 3000, capped at contextLimit when used. See archive-memory/recallBudget.ts. */
     sceneRecallBudget?: number;
     /** Context Allocation screen: custom share of `contextLimit` per prompt part, as a percentage

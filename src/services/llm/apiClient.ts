@@ -1,7 +1,8 @@
-import type { AppSettings, ArchiveChapter, ArchiveIndexEntry, SemanticFact, EntityEntry, BackupMeta, TimelineEvent, SceneEvent, ChapterRefitPreview, ChapterRefitResult, SceneHook, SceneTags } from '../../types';
+import type { AppSettings, ArchiveBook, ArchiveChapter,ArchiveIndexEntry, SemanticFact, EntityEntry, BackupMeta, TimelineEvent, SceneEvent, ChapterRefitPreview, ChapterRefitResult, SceneHook, SceneTags } from '../../types';
 
 import { API_BASE as API } from '../../lib/apiBase';
 import { encryptSettingsProviders } from '../infrastructure/settingsCrypto';
+import { reconcileBooks } from '../archive-memory/bookEngine';
 
 export const api = {
     archive: {
@@ -239,6 +240,38 @@ export const api = {
             return undefined;
         },
     },
+    books: {
+        /**
+         * The campaign's books, checked against its chapters: a book whose
+         * chapters were rolled back, restored away or reopened is dropped (and the
+         * file rewritten), so every reader sees the same valid list.
+         */
+        async list(campaignId: string, chapters?: ArchiveChapter[]): Promise<ArchiveBook[]> {
+            try {
+                const res = await fetch(`${API}/campaigns/${campaignId}/archive/books`);
+                if (!res.ok) return [];
+                const stored: ArchiveBook[] = await res.json();
+                if (!Array.isArray(stored) || stored.length === 0) return [];
+                const valid = reconcileBooks(stored, chapters ?? await api.chapters.list(campaignId));
+                if (valid.length !== stored.length) {
+                    console.log(`[Books] Dropped ${stored.length - valid.length} book(s) whose chapters changed`);
+                    await api.books.save(campaignId, valid);
+                }
+                return valid;
+            } catch (err) {
+                console.warn('[Books] Failed to list:', err);
+                return [];
+            }
+        },
+        async save(campaignId: string, books: ArchiveBook[]): Promise<void> {
+            const res = await fetch(`${API}/campaigns/${campaignId}/archive/books`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(books),
+            });
+            if (!res.ok) throw new Error(`Saving books failed (${res.status})`);
+        },
+    },
     facts: {
         async get(campaignId: string): Promise<SemanticFact[]> {
             try {
@@ -365,79 +398,6 @@ export const api = {
             });
             if (res.ok) return await res.json();
             return undefined;
-        },
-    },
-    vault: {
-        async status(): Promise<{ exists: boolean; unlocked: boolean; hasRemember: boolean }> {
-            const res = await fetch(`${API}/vault/status`);
-            if (!res.ok) throw new Error('Failed to get vault status');
-            return await res.json();
-        },
-        async setup(password: string | null, presets: any[], providers?: any[]): Promise<void> {
-            const res = await fetch(`${API}/vault/setup`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password, presets, providers }),
-            });
-            if (!res.ok) throw new Error('Failed to create vault');
-        },
-        async unlock(password: string, remember: boolean): Promise<void> {
-            const res = await fetch(`${API}/vault/unlock`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password, remember }),
-            });
-            if (!res.ok) throw new Error('Invalid password');
-        },
-        async unlockWithRemembered(): Promise<void> {
-            const res = await fetch(`${API}/vault/unlock-remembered`, {
-                method: 'POST',
-            });
-            if (!res.ok) throw new Error('Failed to unlock with remembered key');
-        },
-        async lock(): Promise<void> {
-            await fetch(`${API}/vault/lock`, { method: 'POST' });
-        },
-        async getKeys(): Promise<{ presets: any[]; providers?: any[] }> {
-            const res = await fetch(`${API}/vault/keys`);
-            if (!res.ok) throw new Error('Vault is locked');
-            return await res.json();
-        },
-        async saveKeys(data: { presets: any[]; providers?: any[] }): Promise<void> {
-            const res = await fetch(`${API}/vault/keys`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(data),
-            });
-            if (!res.ok) throw new Error('Failed to save keys');
-        },
-        async export(password: string): Promise<Blob> {
-            const res = await fetch(`${API}/vault/export`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password }),
-            });
-            if (!res.ok) throw new Error('Failed to export vault');
-            return await res.blob();
-        },
-        async import(file: string, password: string, merge: boolean = true): Promise<void> {
-            const res = await fetch(`${API}/vault/import`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ file, password, merge }),
-            });
-            if (!res.ok) throw new Error('Failed to import vault');
-        },
-        async clearRemembered(): Promise<void> {
-            await fetch(`${API}/vault/remember`, { method: 'DELETE' });
-        },
-        async reset(): Promise<{ archived: string | null }> {
-            const res = await fetch(`${API}/vault/reset`, { method: 'POST' });
-            if (!res.ok) throw new Error('Failed to reset vault');
-            return await res.json();
-        },
-        async delete(): Promise<void> {
-            await fetch(`${API}/vault`, { method: 'DELETE' });
         },
     },
     rules: {

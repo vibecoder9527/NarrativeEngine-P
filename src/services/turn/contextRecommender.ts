@@ -8,12 +8,15 @@
  * Falls back silently on any error (caller handles fallback to substring scan).
  */
 
+import { INVENTORY_ITEM_CATEGORIES } from '../../types';
 import type { EndpointConfig, NPCEntry, LoreChunk, ChatMessage, ArchiveChapter, InventoryItem, CharacterProfile, InventoryItemCategory } from '../../types';
 import { llmCall } from '../../utils/llmCall';
 import { AI_CALL_TIMEOUT_MS } from '../llm/timeouts';
 import { buildInventoryIndex, buildProfileIndex } from './contextMinifier';
 import { extractJsonRobust } from '../infrastructure/jsonExtract';
 import type { ModelRequest, ModelResponse } from './hostFacade';
+import { buildLoreIndexText, type LoreIndex, type LoreIndexOptions } from '../lore/loreAiIndex';
+import { renderPrompt } from '../prompts/promptRegistry';
 
 export type RecommenderResult = {
     relevantNPCNames: string[];   // NPC names the model considers relevant
@@ -38,18 +41,11 @@ function buildNPCRoster(ledger: NPCEntry[]): string {
     }).join('\n');
 }
 
-/**
- * Build a compact lore index from chunks.
- * Sends id + category + header + summary for relevance judgment.
- */
-function buildLoreIndex(chunks: LoreChunk[]): string {
-    if (chunks.length === 0) return 'No lore chunks available.';
-    return chunks
-        .filter(c => !c.alwaysInclude) // alwaysInclude chunks don't need recommendation
-        .map(c => {
-            const sum = c.summary ? ` — ${c.summary}` : '';
-            return `- ID:${c.id} | ${c.category} | ${c.header}${sum}`;
-        }).join('\n');
+/** The lore index header: entry count, and when shortlisted, that it is a keyword shortlist. */
+function loreIndexHeading(index: LoreIndex): string {
+    return index.shortlisted
+        ? `[LORE INDEX — ${index.listed} of ${index.total} entries, the best keyword matches for this turn]`
+        : `[LORE INDEX — ${index.total} entries]`;
 }
 
 /**
@@ -78,22 +74,6 @@ function buildPinnedChapterContext(chapters: ArchiveChapter[]): string {
     }).join('\n\n');
 }
 
-const RECOMMENDER_PROMPT = `You are a context selector for a tabletop RPG game engine. Given a conversation excerpt, a roster of NPCs, lore entries, a player inventory index, and a character profile index, determine which items are RELEVANT to the current scene.
-
-RULES:
-1. An NPC is relevant if they are: mentioned by name/alias, physically present in the scene, directly referenced, or their faction/goals are materially involved.
-2. A lore entry is relevant if: its subject matter relates to the current location, active quest, mentioned organizations, or ongoing conflict.
-3. Inventory categories: Return categories that matter this turn. Combat/trading/crafting/environmental = weapon/armor/equipped/consumable. Travel/exploration = misc. Thievery/investigation = key. Default to equipped only if nothing stands out.
-4. Profile fields: Return fields relevant this turn. Combat = hp, stats, abilities. Social = name, race, class, skills, traits. Default to name only if nothing stands out.
-5. DM-PINNED CHAPTERS are manually flagged as important by the DM. Strongly favor NPCs and lore entries mentioned in pinned chapters.
-6. Be SELECTIVE — only include truly relevant entries.
-7. Return ONLY valid JSON in exactly this format, no other text:
-
-{"npcs": ["Name1"], "lore": ["id1"], "inventoryCategories": ["equipped"], "profileFields": ["name"]}
-
-Valid inventoryCategories: equipped, weapon, armor, consumable, key, currency, misc.
-Valid profileFields: name, race, class, level, hp, mp, stats, skills, abilities, traits, notes.
-If nothing is relevant, return: {"npcs": [], "lore": [], "inventoryCategories": [], "profileFields": []}`;
 
 /**
  * Calls the utility AI endpoint to determine which NPCs and lore chunks
@@ -116,9 +96,18 @@ export async function recommendContext(
     // The `recommenderThinking` block. Off by default: on DS v4 Flash, thinking took
     // each pick from ~1 s to ~20 s and chose no better (Turn Prep Experiment).
     thinking = false,
+    // Rendered helper-injection cards (`renderHelperInjections('recommender', …)`). Placed
+    // after the indexes and conversation, before the closing JSON instruction.
+    addenda = '',
+    // Lore tab switches: AI-written index lines, and the shortlist for a large index (lore/loreAiIndex.ts).
+    loreIndexOptions: LoreIndexOptions = {},
 ): Promise<RecommenderResult> {
     const npcRoster = buildNPCRoster(npcLedger);
-    const loreIndex = buildLoreIndex(loreChunks);
+    const loreIndexResult = buildLoreIndexText(loreChunks, loreIndexOptions);
+    const loreIndex = loreIndexResult.text;
+    if (loreIndexResult.shortlisted) {
+        console.log(`[ContextRecommender] Lore index shortlisted: ${loreIndexResult.listed} of ${loreIndexResult.total} entries.`);
+    }
     const conversation = buildConversationExcerpt(messages, userMessage);
     const inventoryIndex = buildInventoryIndex(inventoryItems || []);
     const profileIndex = buildProfileIndex(characterProfile || { name: '', race: '', class: '', level: 1, hp: { current: 20, max: 20 }, stats: {}, skills: [], abilities: [], traits: [], notes: '' });
@@ -127,7 +116,7 @@ export async function recommendContext(
         ? `\n[DM-PINNED CHAPTERS — manually selected as relevant]\n${buildPinnedChapterContext(pinnedChapters)}\n`
         : '';
 
-    const userContent = `${RECOMMENDER_PROMPT}\n\n[NPC ROSTER — ${npcLedger.length} characters]\n${npcRoster}\n\n[LORE INDEX — ${loreChunks.filter(c => !c.alwaysInclude).length} entries]\n${loreIndex}\n${pinnedSection}[INVENTORY INDEX]\n${inventoryIndex}\n\n[PROFILE INDEX]\n${profileIndex}\n\n[RECENT CONVERSATION]\n${conversation}\n\nRespond with the JSON object now:`;
+    const userContent = `${renderPrompt('turn.recommender')}\n\n[NPC ROSTER — ${npcLedger.length} characters]\n${npcRoster}\n\n${loreIndexHeading(loreIndexResult)}\n${loreIndex}\n${pinnedSection}[INVENTORY INDEX]\n${inventoryIndex}\n\n[PROFILE INDEX]\n${profileIndex}\n\n[RECENT CONVERSATION]\n${conversation}\n\n${addenda ? `${addenda}\n\n` : ''}Respond with the JSON object now:`;
 
     console.log(`[ContextRecommender] Sending recommendation request...`);
 
@@ -149,7 +138,7 @@ export async function recommendContext(
         throw new Error('No valid JSON in recommender response');
     }
 
-    const validCats = new Set(['equipped', 'weapon', 'armor', 'consumable', 'key', 'currency', 'misc']);
+    const validCats = new Set<string>(['equipped', ...INVENTORY_ITEM_CATEGORIES]);
     const validFields = new Set(['name', 'race', 'class', 'level', 'hp', 'mp', 'stats', 'skills', 'abilities', 'traits', 'notes']);
 
     const result: RecommenderResult = {

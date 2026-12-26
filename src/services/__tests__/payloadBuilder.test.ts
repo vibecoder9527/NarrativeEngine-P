@@ -57,14 +57,13 @@ const baseSettings = (): AppSettings => ({
     contextLimit: 8192,
 } as unknown as AppSettings);
 
-describe('buildPayload — default rules fallback', () => {
-    it('injects DEFAULT_RULES when rulesRaw is empty', () => {
+describe('buildPayload — rules text', () => {
+    it.each(['', '  \n'])('sends no rules when rulesRaw is blank (%j)', (blank) => {
         const ctx = baseContext();
-        ctx.rulesRaw = '';
+        ctx.rulesRaw = blank;
         const result = buildPayload({ settings: baseSettings(), context: ctx, history: [], userMessage: 'I look around' });
-        const firstSystem = result.messages.find(m => m.role === 'system');
-        expect(firstSystem).toBeDefined();
-        expect(firstSystem!.content).toContain('ROLE: GM of a believable world');
+        expect(JSON.stringify(result.messages)).not.toContain('ROLE: GM of a believable world');
+        expect(result.trace?.some(t => t.source === 'Raw Rules')).toBe(false);
     });
 
     it('uses user-provided rulesRaw instead of DEFAULT_RULES', () => {
@@ -193,7 +192,7 @@ function makeDivergenceRegister(text: string): DivergenceRegister {
 // ── Scenario 1: Minimal ────────────────────────────────────────────────────────
 describe('buildPayload — scenario 1: minimal', () => {
     it('first message is system and contains stable preamble (rules text)', () => {
-        const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: 'Hello world' });
+        const result = buildPayload({ settings: baseSettings(), context: { ...baseContext(), rulesRaw: DEFAULT_RULES }, history: [], userMessage: 'Hello world' });
         // Minimum: at least a stable system message + final user message.
         expect(result.messages.length).toBeGreaterThanOrEqual(2);
         expect(result.messages[0].role).toBe('system');
@@ -866,6 +865,51 @@ describe('buildPayload — scenario 9: smart bookkeeping vs legacy', () => {
         expect(allContent).toContain('[CHARACTER]');
     });
 
+    it('the Character Ledger sheet (playerCharacter) reaches the GM alongside the smart-bookkeeping stub', () => {
+        const ctx = {
+            ...baseContext(),
+            smartBookkeepingActive: true,
+            characterProfileData: {
+                name: 'Wilk', race: '', class: '', level: 1, hp: { current: 20, max: 20 },
+                stats: {}, skills: [], abilities: [], traits: [], notes: '',
+            },
+            inventoryItems: [],
+            playerCharacter: {
+                id: 'pc1', name: 'Wilk', aliases: '', appearance: 'Wiry netrunner, chrome left arm, shaved head',
+                faction: 'Voodoo Boys', storyRelevance: 'Ex-Arasaka sysadmin on the run', status: 'Alive',
+                voice: 'Clipped, sardonic', personality: 'Paranoid but loyal', exampleOutput: '', isPC: true,
+                wants: { short: ['Find a ripperdoc'], medium: [], long: 'Erase his corporate past' },
+            },
+        } as unknown as GameContext;
+
+        const result = buildPayload({ settings: baseSettings(), context: ctx, history: [], userMessage: 'I look in the mirror.' });
+        const allContent = result.messages.map(m => m.content as string).join('\n');
+        expect(allContent).toContain('[CHARACTER]');
+        expect(allContent).toContain('[PLAYER CHARACTER SHEET — Wilk');
+        expect(allContent).toContain('Appearance: Wiry netrunner, chrome left arm, shaved head');
+        expect(allContent).toContain('Personality: Paranoid but loyal');
+        expect(allContent).toContain('Voice: Clipped, sardonic');
+        expect(allContent).toContain('Background: Ex-Arasaka sysadmin on the run');
+        expect(allContent).toContain('Goal: Erase his corporate past');
+    });
+
+    it('a name-only playerCharacter adds no sheet block', () => {
+        const ctx = {
+            ...baseContext(),
+            smartBookkeepingActive: true,
+            characterProfileData: {
+                name: 'Wilk', race: '', class: '', level: 1, hp: { current: 20, max: 20 },
+                stats: {}, skills: [], abilities: [], traits: [], notes: '',
+            },
+            inventoryItems: [],
+            playerCharacter: { id: 'pc1', name: 'Wilk', aliases: '', appearance: '', faction: '', storyRelevance: '', status: 'Alive', voice: '', personality: '', exampleOutput: '', isPC: true },
+        } as unknown as GameContext;
+
+        const result = buildPayload({ settings: baseSettings(), context: ctx, history: [], userMessage: 'Hi' });
+        const allContent = result.messages.map(m => m.content as string).join('\n');
+        expect(allContent).not.toContain('PLAYER CHARACTER SHEET');
+    });
+
     it('smart bookkeeping: [INVENTORY] block appears when inventoryCategories provided and items exist', () => {
         const ctx = {
             ...baseContext(),
@@ -902,6 +946,28 @@ describe('buildPayload — scenario 9: smart bookkeeping vs legacy', () => {
             .map(m => m.content as string)
             .join('\n');
         expect(allContent).toContain('[INVENTORY]');
+    });
+
+    it('smart bookkeeping: the whole inventory is sent when it fits, not only the picked categories', () => {
+        const item = (id: string, name: string, category: string) => ({
+            id, name, qty: 1, category, keywords: [], equipped: false, lastUsedScene: '001', importance: 5, notes: '',
+        });
+        const ctx = {
+            ...baseContext(),
+            smartBookkeepingActive: true,
+            characterProfileData: {
+                name: 'Gareth', race: 'Human', class: 'Fighter', level: 5, hp: { current: 40, max: 50 },
+                stats: {}, skills: ['Athletics'], abilities: [], traits: [], notes: '',
+            },
+            inventoryItems: [item('i1', 'Iron Sword', 'weapon'), item('i2', 'Lucky Coin', 'misc'), item('i3', 'Gate Key', 'key')],
+        } as unknown as GameContext;
+
+        const result = buildPayload({ settings: baseSettings(), context: ctx, history: [], userMessage: 'I draw my sword.', inventoryCategories: ['weapon'], profileFields: ['name'] });
+        const allContent = result.messages.map(m => m.content as string).join('\n');
+        expect(allContent).toContain('Iron Sword');
+        expect(allContent).toContain('Lucky Coin');
+        expect(allContent).toContain('Gate Key');
+        expect(allContent).toContain('SK:Athletics');
     });
 
     it('smart bookkeeping: [PROFILE] block appears when profileFields provided', () => {
@@ -981,7 +1047,7 @@ describe('buildPayload — scenario 9: smart bookkeeping vs legacy', () => {
 // ── Scenario 10: cache_control: ephemeral markers ──────────────────────────────
 describe('buildPayload — cache_control: ephemeral markers', () => {
     it('stable content system message has cache_control: ephemeral', () => {
-        const result = buildPayload({ settings: baseSettings(), context: baseContext(), history: [], userMessage: 'Hello world' });
+        const result = buildPayload({ settings: baseSettings(), context: { ...baseContext(), rulesRaw: DEFAULT_RULES }, history: [], userMessage: 'Hello world' });
         const stableMsg = result.messages.find(
             m => m.role === 'system' && typeof m.content === 'string' && m.content.includes('ROLE: GM of a believable world')
         );

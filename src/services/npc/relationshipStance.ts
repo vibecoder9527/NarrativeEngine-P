@@ -16,77 +16,22 @@ import { countTokens } from '../infrastructure/tokenizer';
 import { llmCall } from '../../utils/llmCall';
 import { AI_CALL_TIMEOUT_MS } from '../llm/timeouts';
 import {
-    clashes,
+    clashTheme,
     injectionScore,
     selectTiers,
+    strongestClashes,
     type RelationshipMemoryReadingContext,
 } from './relationshipMemoryReading';
-import { compactRelationshipMemoryEdge } from './relationshipMemoryCompaction';
+import { compactRelationshipMemoryEdge, mergeRepeatedMemories } from './relationshipMemoryCompaction';
 import type { ModelRequest, ModelResponse } from '../turn/hostFacade';
+import { renderPrompt } from '../prompts/promptRegistry';
+import { defaultPromptText } from '../prompts/promptCatalog';
 
 /** The exact WO-3.5 prompt. Only the named input substitutions are made.
  *  WO-3.5: de-gendered (every NPC is no longer assumed "she" and every target "him"),
  *  and the verbatim rule moved — the model now returns scene ids and the engine
  *  renders the canonical line, so exactness is guaranteed by construction. */
-export const RELATIONSHIP_STANCE_PROMPT = `You are working out what one person is feeling and wanting at this exact moment
-of an ongoing story. You are NOT writing the scene — someone else writes the
-scene. Your only job is to decide what is TRUE inside {name} and hand it over.
-
-[WHO THEY ARE]
-{name} — {statuses}
-{name} will not, under any circumstance: {non-negotiables}
-
-[EVERY MOMENT {name} REMEMBERS OF {target}]
-{full history — one line each, weight already stamped. Do not re-rank it.}
-
-[CONTRADICTIONS FOUND IN THAT HISTORY]
-{clash pairs}
-
-[HOW {name} HAS ACTUALLY BEHAVED TOWARD {target}]
-{the recorded outcomes, aggregated}
-
-[THE ROOM, RIGHT NOW]
-{current scene context}
-
-Work in this order:
-
-1. Read the room. What kind of moment is this, and what did {target} just
-   CHOOSE to do? The room decides which memories are live — nothing else.
-
-2. Pick ONE contradiction that this room activates. Not the strongest, not the
-   most recent — the one this specific moment presses on. Name the ones you
-   rejected, one clause each. If the room presses on none of them, say so; a
-   quiet scene is allowed to be quiet.
-
-3. What does {name} want from THIS moment — not from {target} in general, not
-   from their life. From the next five minutes. Specific enough that it implies
-   behaviour.
-
-4. What are they concealing. What will they refuse. What do they believe about
-   {target} that may simply be wrong.
-
-5. Their manner comes from how they have ACTUALLY behaved toward {target} above
-   — not from a personality label. Then: how far does this room push them past
-   that baseline, measured against the worst and best moments in their own
-   history? Say WHERE THEY LAND. Do not decide whether they "break character" —
-   that is not a question with an answer. Far enough simply is the break.
-
-RULES — these are what make the output usable:
-
-- NEVER CONCLUDE. "They are conflicted: resentful but still attached" is a
-  failure. It compresses everything back into one feeling and destroys the
-  reason you were asked. Hold both halves open. Let them stay uncomfortable.
-- Cite the contradicting memories by their scene number ONLY — "#123". Do not
-  retype them, do not paraphrase them, do not explain them. The exact wording
-  is added back for you.
-- {name} is not omniscient about {target}. Anything they believe about
-  {target}'s motives is a belief, marked as one, and allowed to be wrong.
-- They never name their own contradiction aloud. It shows in what they do.
-
-Return JSON only:
-{"wants_now":"", "hiding":"", "wont":"", "in_tension":["#123","#298"],
- "believes":"", "manner":"", "strain":"", "considered":[""],
- "read_room_as":""}`;
+export const RELATIONSHIP_STANCE_PROMPT = defaultPromptText('npc.relationship-stance');
 
 export const CHEAP_TIER_RECORD_LIMIT = 5;
 
@@ -118,6 +63,11 @@ export type RelationshipStanceInput = {
     sceneKey: string;
     sceneMood: RelationshipMemoryMood;
     sceneContext: string;
+    /** Chat history as the turn reads it, before this turn's own messages. Lets a saved
+     *  stance expire: on a re-run of the same turn (regenerate), after a rewind past the turn
+     *  it was made on, and after STANCE_REFRESH_TURNS turns. Without it a saved stance lasts
+     *  for as long as the scene key holds. */
+    messages?: readonly { id: string; role: string }[];
     /** User-selected output-token cap for the owned npc-stance call. */
     maxTokens?: number;
     modelCall?: RelationshipStanceModelCall;
@@ -140,9 +90,19 @@ type RawStance = {
     read_room_as?: unknown;
 };
 
-const stanceCache = new Map<string, Promise<RelationshipStance[]>>();
+type StanceCacheEntry = {
+    promise: Promise<RelationshipStance[]>;
+    /** Id of the newest history message when the stance was made; `null` for an empty history. */
+    anchorId: string | null;
+    settled: boolean;
+};
+
+const stanceCache = new Map<string, StanceCacheEntry>();
 /** Each entry is one cast-and-place combination; old ones are never read again. */
 const STANCE_CACHE_LIMIT = 32;
+/** A saved stance is re-read for this many player turns at most, then made again: its
+ *  wants/manner/strain were written from the turn it was made on and go stale. */
+export const STANCE_REFRESH_TURNS = 5;
 
 export function clearRelationshipStanceCache(): void {
     stanceCache.clear();
@@ -201,7 +161,7 @@ function recordsForNpc(
     const edge = input.relationshipMemoriesNpcToMc.filter(record =>
         record.subject === npcId && record.target === 'MC'
     );
-    return compactRelationshipMemoryEdge(edge).records;
+    return compactRelationshipMemoryEdge(mergeRepeatedMemories(edge)).records;
 }
 
 function readingContext(input: RelationshipStanceInput): RelationshipMemoryReadingContext {
@@ -222,17 +182,21 @@ function weightedRecords(
     return records.map(record => formatWeightedRecord(record, injectionScore(record, context)));
 }
 
-function clashLines(
+/** One entry per contradiction: its theme, then the two memory lines. */
+function clashEntries(
     records: readonly RelationshipMemoryRecord[],
     context: RelationshipMemoryReadingContext,
-): string[] {
+): { theme: string; lines: [string, string] }[] {
     const scoreByRecord = new Map(
         records.map(record => [record, injectionScore(record, context)] as const)
     );
-    return clashes(records, context).flatMap(([left, right]) => [
-        formatRelationshipStanceRecord(left, scoreByRecord.get(left) ?? 0),
-        formatRelationshipStanceRecord(right, scoreByRecord.get(right) ?? 0),
-    ]);
+    return strongestClashes(records, context).map(pair => ({
+        theme: clashTheme(pair) ?? 'unsorted',
+        lines: [
+            formatRelationshipStanceRecord(pair[0], scoreByRecord.get(pair[0]) ?? 0),
+            formatRelationshipStanceRecord(pair[1], scoreByRecord.get(pair[1]) ?? 0),
+        ],
+    }));
 }
 
 export function buildRelationshipStancePrompt(
@@ -254,27 +218,31 @@ export function buildRelationshipStancePrompt(
         .slice(0, CHEAP_TIER_RECORD_LIMIT)
         .map(item => item.record);
     const history = all.map(record => record.line).join('\n');
-    const clashesText = clashLines(records, context).join('\n');
+    const contradictions = clashEntries(records, context);
+    const clashesText = contradictions
+        .map(({ theme, lines }) => [`Theme: ${theme}`, ...lines].join('\n'))
+        .join('\n\n');
     const outcomes = records.map(record => `- ${record.outcome}`).join('\n') || '- no recorded outcomes';
-    // `replaceAll`, not `replace`: the de-gendered WO-3.5 prompt names {name} 7 times and
-    // {target} 8, and a string-pattern `replace` fills only the first — which shipped a prompt
-    // whose identity header read literally "{name} — imprisoned". Function replacements are
-    // used so `$&`/`$1` appearing in scene text or a character name cannot be interpreted as a
-    // substitution pattern. The residue assertion in the tests guards both.
-    const prompt = RELATIONSHIP_STANCE_PROMPT
-        .replaceAll('{name}', () => npc.name)
-        .replaceAll('{statuses}', () => statusText(npc))
-        .replaceAll('{non-negotiables}', () => nonNegotiablesText(npc))
-        .replaceAll('{target}', () => target)
-        .replaceAll('{full history — one line each, weight already stamped. Do not re-rank it.}', () => history || '- no recorded memories')
-        .replaceAll('{clash pairs}', () => clashesText || 'none found')
-        .replaceAll('{the recorded outcomes, aggregated}', () => outcomes)
-        .replaceAll('{current scene context}', () => sceneContext);
+    // renderPrompt fills every occurrence (the de-gendered WO-3.5 prompt names {{name}} 7 times
+    // and {{target}} 8; a first-only `replace` once shipped a header reading literally
+    // "{name} — imprisoned") in one pass with literal values, so `$&`/`$1` or a placeholder
+    // inside scene text or a character name is never re-interpreted. The residue assertion in
+    // the tests guards both.
+    const prompt = renderPrompt('npc.relationship-stance', {
+        name: npc.name,
+        statuses: statusText(npc),
+        nonNegotiables: nonNegotiablesText(npc),
+        target,
+        history: history || '- no recorded memories',
+        clashes: clashesText || 'none found',
+        outcomes,
+        sceneContext,
+    });
     return {
         prompt,
         fullHistory: all,
         topRecords,
-        clashLines: clashesText ? clashesText.split('\n') : [],
+        clashLines: contradictions.flatMap(({ lines }) => lines),
     };
 }
 
@@ -369,8 +337,38 @@ function parseStance(
     };
 }
 
+/** What the on-stage NPCs remember of the player, in brief: a new memory for any of them
+ *  makes a new key, so the stance is made again from it. */
+function memoryFingerprint(input: RelationshipStanceInput): string {
+    return [...new Set(input.onStageNpcIds)].sort().map(npcId => {
+        const records = input.relationshipMemoriesNpcToMc.filter(record =>
+            record.subject === npcId && record.target === 'MC');
+        const latest = records.reduce((best, record) => Math.max(best, sceneNumber(record.sceneId)), 0);
+        return `${npcId}:${records.length}:${latest}`;
+    }).join(',');
+}
+
 function cacheKey(input: RelationshipStanceInput): string {
-    return `${input.campaignId ?? 'no-campaign'}|${input.sceneKey}`;
+    return `${input.campaignId ?? 'no-campaign'}|${input.sceneKey}|${memoryFingerprint(input)}`;
+}
+
+function newestMessageId(messages: readonly { id: string }[]): string | null {
+    return messages.length > 0 ? messages[messages.length - 1].id : null;
+}
+
+/** A saved stance is reused only on a later turn, within STANCE_REFRESH_TURNS, of the history
+ *  it was made from. Same newest message = the same turn run again (regenerate or a resend
+ *  after a delete); anchor gone = history rewound past it. Both make it again. */
+function isReusable(entry: StanceCacheEntry, messages: RelationshipStanceInput['messages']): boolean {
+    if (!messages) return true;
+    let start = 0;
+    if (entry.anchorId !== null) {
+        const index = messages.findIndex(message => message.id === entry.anchorId);
+        if (index === -1) return false;
+        start = index + 1;
+    }
+    const turnsSince = messages.slice(start).filter(message => message.role === 'user').length;
+    return turnsSince >= 1 && turnsSince < STANCE_REFRESH_TURNS;
 }
 
 function buildSceneStances(input: RelationshipStanceInput): Promise<RelationshipStance[]> {
@@ -446,7 +444,9 @@ function buildSceneStances(input: RelationshipStanceInput): Promise<Relationship
 /**
  * Computes all present NPC readings concurrently and caches the whole scene. A cached promise
  * prevents a second call while the first set is still in flight; failed NPCs remain absent from
- * the cached result for the rest of the scene, so failure isolation never becomes a retry loop.
+ * the cached result until it expires, so failure isolation never becomes a retry loop. A saved
+ * set expires when the cast, place, scene note or on-stage memories change, and (given
+ * `messages`) on a re-run of its own turn, a rewind past it, or after STANCE_REFRESH_TURNS turns.
  */
 export function computeRelationshipStances(input: RelationshipStanceInput): Promise<RelationshipStance[]> {
     if (input.enabled === false || input.npcs.length === 0 || input.onStageNpcIds.length === 0) {
@@ -454,18 +454,25 @@ export function computeRelationshipStances(input: RelationshipStanceInput): Prom
     }
     const key = cacheKey(input);
     const existing = stanceCache.get(key);
-    if (existing) return existing;
-    const promise = buildSceneStances(input).catch(error => {
+    // Still in flight: share it, whatever the history says, so one turn never calls twice.
+    if (existing && (!existing.settled || isReusable(existing, input.messages))) return existing.promise;
+    stanceCache.delete(key); // re-inserted below, so it counts as the newest entry
+    const entry: StanceCacheEntry = {
+        promise: Promise.resolve([]),
+        anchorId: input.messages ? newestMessageId(input.messages) : null,
+        settled: false,
+    };
+    entry.promise = buildSceneStances(input).catch(error => {
         console.warn('[RelationshipStance] Scene stance pass failed:', error);
-        return [];
-    });
-    stanceCache.set(key, promise);
+        return [] as RelationshipStance[];
+    }).finally(() => { entry.settled = true; });
+    stanceCache.set(key, entry);
     while (stanceCache.size > STANCE_CACHE_LIMIT) {
         const oldest = stanceCache.keys().next().value;
         if (oldest === undefined) break;
         stanceCache.delete(oldest);
     }
-    return promise;
+    return entry.promise;
 }
 
 /**

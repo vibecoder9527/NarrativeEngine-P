@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../../store/useAppStore';
-import { VaultSection } from './VaultSection';
+import { KeyStorageNote } from './KeyStorageNote';
 import { LanguageSection } from './LanguageSection';
 import { BackgroundControl } from '../BackgroundControl';
 import { StoryTextColors } from '../chat/StoryTextColors';
@@ -714,7 +714,7 @@ export function GlobalSettingsTab() {
         </div>
         <div className="pt-2 border-t border-border space-y-1">
           <span className="text-[10px] text-text-primary uppercase tracking-wider font-bold">Text colours</span>
-          <p className="text-[9px] text-text-dim leading-tight">Colour story text by how the GM writes it. Unset ones follow the theme. "Dialogue" is coloured up to the closing quote or the end of its paragraph; 'single quotes' and [brackets] only when they close in the same paragraph, so apostrophes never count.</p>
+          <p className="text-[9px] text-text-dim leading-tight">Colour story text by how the GM writes it. Unset ones follow the theme. "Dialogue" is coloured up to the closing quote or the end of its paragraph; 'single quotes' and [brackets] only when they close in the same paragraph, so apostrophes never count. Names are the NPCs, places and lore terms you can hover for a card.</p>
           <StoryTextColors />
         </div>
       </div>
@@ -753,9 +753,9 @@ export function GlobalSettingsTab() {
       <div data-ui="settings-section" data-group="security" data-active={activeGroup === 'security' ? 'true' : undefined} className="contents">
       <h4 data-ui="settings-group" className="hidden">Security</h4>
 
-      {/* Vault Export/Import */}
+      {/* Where API keys are stored */}
       <div className="md:col-span-2">
-        <VaultSection />
+        <KeyStorageNote />
       </div>
       </div>
       </div>
